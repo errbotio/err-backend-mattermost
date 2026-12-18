@@ -1,0 +1,378 @@
+import asyncio
+import importlib.metadata
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from errbot.backend_plugin_manager import BackendPluginManager
+from errbot.backends.base import (
+    AWAY,
+    ONLINE,
+    Card,
+    Message,
+    RoomDoesNotExistError,
+    RoomError,
+    UserDoesNotExistError,
+)
+from errbot.bootstrap import CORE_BACKENDS, bot_config_defaults
+from errbot.core import ErrBot
+from errbot.utils import entry_point_plugins, find_roots
+from mattermostdriver.exceptions import InvalidOrMissingParameters, NotEnoughPermissions
+
+from err_backend_mattermost import MattermostBackend
+from err_backend_mattermost.mattermostlib.mattermostPerson import MattermostPerson
+from err_backend_mattermost.mattermostlib.mattermostRoom import MattermostRoom
+from err_backend_mattermost.mattermostlib.mattermostRoomOccupant import MattermostRoomOccupant
+
+
+def _make_config(tmp_path):
+    config = SimpleNamespace(
+        BOT_DATA_DIR=str(tmp_path),
+        BOT_LOG_FILE=str(tmp_path / "errbot.log"),
+        BOT_EXTRA_PLUGIN_DIR=None,
+        BOT_LOG_LEVEL=logging.DEBUG,
+        BOT_ASYNC=False,
+        BOT_PREFIX="!",
+        BOT_ADMINS=("@admin",),
+        BOT_IDENTITY={
+            "team": "test-team",
+            "server": "mattermost.example.com/",
+            "token": "secret-token",
+            "scheme": "https",
+            "port": 8065,
+            "insecure": False,
+            "timeout": 30,
+            "cards_hook": "hook-123",
+        },
+    )
+    bot_config_defaults(config)
+    return config
+
+
+@pytest.fixture
+def bot_config(tmp_path):
+    return _make_config(tmp_path)
+
+
+@pytest.fixture
+def backend(bot_config):
+    mm = MattermostBackend(bot_config)
+    mm.driver = MagicMock()
+    mm.driver.options = {
+        "scheme": "https",
+        "url": "mattermost.example.com",
+        "port": 8065,
+    }
+    mm.driver.client.url = "https://mattermost.example.com:8065/api/v4"
+    mm.driver.client.token = "secret-token"
+    mm.teamid = "team-1"
+    mm.bot_identifier = MattermostPerson(mm.driver, userid="bot-1", teamid="team-1")
+    mm.plugin_manager = MagicMock()
+    mm.plugin_manager.get_all_active_plugins.return_value = []
+    return mm
+
+
+class TestPackaging:
+    def test_entry_point_registered(self):
+        eps = importlib.metadata.entry_points(group="errbot.backend_plugins")
+        names = [ep.name for ep in eps]
+        assert "mattermost" in names
+
+        ep = next(ep for ep in eps if ep.name == "mattermost")
+        backend_cls = ep.load()
+        assert backend_cls.__name__ == "MattermostBackend"
+        assert issubclass(backend_cls, ErrBot)
+
+    def test_entry_point_discovers_plug_file(self):
+        paths = entry_point_plugins("errbot.backend_plugins")
+        plug_files = [
+            Path(p) / "err_backend_mattermost.plug" for p in paths if (Path(p) / "err_backend_mattermost.plug").exists()
+        ]
+        assert plug_files, "Expected err_backend_mattermost.plug to be discoverable via errbot.backend_plugins"
+
+    def test_repo_root_discovers_plug_file(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        roots = find_roots(str(repo_root))
+        expected = str(repo_root / "src" / "err_backend_mattermost")
+        assert expected in roots
+
+    def test_backend_plugin_manager_discovers_without_extra_search_dirs(self, bot_config):
+        bpm = BackendPluginManager(bot_config, "errbot.backends", "Mattermost", ErrBot, CORE_BACKENDS)
+        assert bpm.plugin_info is not None
+        assert bpm.plugin_info.name == "Mattermost"
+        assert bpm.plugin_info.module == "err_backend_mattermost"
+
+        loaded = bpm.load_plugin()
+        assert isinstance(loaded, ErrBot)
+        assert loaded.mode == "mattermost"
+
+
+class TestMattermostBackend:
+    def test_init_and_properties(self, backend):
+        assert backend.mode == "mattermost"
+        assert backend.userid == "bot-1"
+        assert backend.url == "mattermost.example.com"
+        assert backend.team == "test-team"
+        assert backend.cards_hook == "hook-123"
+        assert hash(backend) == 0
+
+    def test_username_to_userid(self, backend):
+        backend.driver.users.get_user_by_username.return_value = {"id": "user-42"}
+        assert backend.username_to_userid("@alice") == "user-42"
+        backend.driver.users.get_user_by_username.assert_called_once_with(username="alice")
+
+        backend.driver.users.get_user_by_username.return_value = None
+        with pytest.raises(UserDoesNotExistError):
+            backend.username_to_userid("ghost")
+
+    def test_build_identifier_user_and_room(self, backend):
+        backend.driver.users.get_user_by_username.return_value = {"id": "user-1"}
+        backend.driver.channels.create_direct_message_channel.return_value = {"id": "dm-1"}
+        person = backend.build_identifier("@alice")
+        assert isinstance(person, MattermostPerson)
+        assert person.userid == "user-1"
+        assert person.channelid == "dm-1"
+
+        direct_by_id = backend.build_identifier("user-1")
+        assert isinstance(direct_by_id, MattermostPerson)
+        assert direct_by_id.userid == "user-1"
+
+        backend.driver.channels.get_channel_by_name.return_value = {"id": "chan-1", "name": "town-square"}
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "town-square"}
+        room = backend.build_identifier("~town-square")
+        assert isinstance(room, MattermostRoom)
+        assert room.id == "chan-1"
+        assert room.name == "town-square"
+
+    def test_get_direct_channel_error(self, backend):
+        backend.driver.channels.create_direct_message_channel.side_effect = InvalidOrMissingParameters("bad")
+        with pytest.raises(RoomDoesNotExistError):
+            backend.get_direct_channel("bot-1", "bad-user")
+
+    def test_prepare_message_body_chunks_and_closes_code_blocks(self, backend):
+        assert backend.prepare_message_body("hello world", 100) == ["hello world"]
+        assert backend.prepare_message_body("```\nunclosed", 100) == ["```\nunclosed\n```\n"]
+
+        body = "```\n" + ("a" * 20) + "\n" + ("b" * 20) + "\n```"
+        parts = backend.prepare_message_body(body, 25)
+        assert len(parts) >= 2
+        for part in parts:
+            assert part.count("```") % 2 == 0
+
+    def test_send_message_direct_and_threaded(self, backend):
+        parent = Message("hi", extras={"root_id": "root-1"})
+        msg = Message("hello **world**", parent=parent)
+        msg.frm = backend.bot_identifier
+        msg.to = MattermostPerson(backend.driver, userid="user-1", channelid="dm-1", teamid="team-1")
+        backend.driver.users.get_user.return_value = {"username": "alice"}
+
+        backend.send_message(msg)
+
+        backend.driver.posts.create_post.assert_called_once()
+        options = backend.driver.posts.create_post.call_args.kwargs["options"]
+        assert options["channel_id"] == "dm-1"
+        assert options["root_id"] == "root-1"
+        assert "hello" in options["message"]
+
+    def test_send_message_divert_to_private_from_room_occupant(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        backend.driver.users.get_user.return_value = {"username": "alice"}
+        backend.driver.users.get_user_by_username.return_value = {"id": "user-1"}
+        backend.driver.channels.create_direct_message_channel.return_value = {"id": "dm-9"}
+
+        occupant = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
+        )
+        msg = Message("secret")
+        msg.frm = backend.bot_identifier
+        msg.to = occupant
+
+        backend.send_message(msg)
+        options = backend.driver.posts.create_post.call_args.kwargs["options"]
+        assert options["channel_id"] == "dm-9"
+
+    def test_send_card(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+        card = Card(
+            body="Card body",
+            to=room,
+            summary="Summary",
+            title="Title",
+            link="https://example.com",
+            color="green",
+            fields=(("Key", "Val"),),
+        )
+
+        backend.send_card(card)
+
+        backend.driver.webhooks.call_webhook.assert_called_once()
+        hook_id = backend.driver.webhooks.call_webhook.call_args.args[0]
+        options = backend.driver.webhooks.call_webhook.call_args.kwargs["options"]
+        assert hook_id == "hook-123"
+        assert options["channel"] == "general"
+        assert options["attachments"][0]["color"] == "#008000"
+        assert options["attachments"][0]["fields"] == [{"title": "Key", "value": "Val", "short": True}]
+
+    def test_event_handlers(self, backend):
+        backend.callback_message = MagicMock()
+        backend.callback_mention = MagicMock()
+        backend.callback_presence = MagicMock()
+        backend.connect_callback = MagicMock()
+        backend.callback_room_joined = MagicMock()
+        backend.callback_room_left = MagicMock()
+
+        backend.driver.channels.create_direct_message_channel.return_value = {"id": "dm-2"}
+
+        post_payload = json.dumps(
+            {
+                "event": "posted",
+                "data": {
+                    "team_id": "team-1",
+                    "channel_id": "dm-1",
+                    "channel_type": "D",
+                    "post": json.dumps({"id": "post-1", "user_id": "user-1", "message": "hello", "root_id": ""}),
+                    "mentions": json.dumps(["user-2", "bot-1"]),
+                },
+                "broadcast": {"channel_id": "dm-1"},
+            }
+        )
+        asyncio.run(backend.mattermost_event_handler(post_payload))
+        backend.callback_message.assert_called_once()
+        msg = backend.callback_message.call_args.args[0]
+        assert msg.body == "hello"
+        assert msg.extras["id"] == "post-1"
+        assert msg.extras["root_id"] == "post-1"
+        backend.callback_mention.assert_called_once()
+        assert len(backend.callback_mention.call_args.args[1]) == 1
+
+        status_payload = json.dumps({"event": "status_change", "data": {"user_id": "user-1", "status": "away"}})
+        asyncio.run(backend.mattermost_event_handler(status_payload))
+        presence = backend.callback_presence.call_args.args[0]
+        assert presence.status == AWAY
+
+        hello_payload = json.dumps({"event": "hello", "data": {}})
+        asyncio.run(backend.mattermost_event_handler(hello_payload))
+        backend.connect_callback.assert_called_once()
+        assert backend.callback_presence.call_args.args[0].status == ONLINE
+
+        custom_handler = MagicMock()
+        backend.register_handler("custom_event", custom_handler)
+        asyncio.run(backend.mattermost_event_handler(json.dumps({"event": "custom_event"})))
+        custom_handler.assert_called_once()
+
+    def test_build_reply_and_prefix(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        backend.driver.users.get_user.return_value = {"username": "alice"}
+        occupant = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
+        )
+        incoming = Message("ping", frm=occupant, extras={"root_id": "root-99"})
+
+        reply = backend.build_reply(incoming, text="pong", threaded=True)
+        assert isinstance(reply.to, MattermostRoom)
+        assert reply.extras["root_id"] == "root-99"
+        assert reply.parent is incoming
+        backend.driver.posts.get_post.assert_called_once_with("root-99")
+
+        private_reply = backend.build_reply(incoming, text="dm", private=True)
+        assert private_reply.to is occupant
+
+        backend.prefix_groupchat_reply(reply, occupant)
+        assert reply.body == "@alice: pong"
+        assert backend.is_from_self(reply) is True
+        assert backend.is_from_self(incoming) is False
+
+    def test_rooms_and_channel_lookup_errors(self, backend):
+        backend.driver.channels.get_channels_for_user.return_value = [
+            {"id": "c1", "team_id": "team-1", "type": "O"},
+            {"id": "c2", "team_id": "team-1", "type": "D"},
+        ]
+        backend.driver.channels.get_channel.return_value = {"id": "c1", "name": "general"}
+        rooms = backend.rooms()
+        assert len(rooms) == 1
+        assert rooms[0].name == "general"
+
+        backend.driver.channels.get_channel.return_value = {}
+        with pytest.raises(RoomDoesNotExistError, match="c-missing"):
+            backend.channelid_to_channelname("c-missing")
+
+        backend.driver.channels.get_channel_by_name.return_value = {}
+        with pytest.raises(RoomDoesNotExistError, match="missing-room"):
+            backend.channelname_to_channelid("missing-room")
+
+    def test_serve_once_ensures_event_loop(self, backend):
+        fake_driver = MagicMock()
+        fake_driver.teams.get_team_by_name.return_value = {"id": "team-1"}
+        fake_driver.users.get_user.return_value = {"id": "bot-1"}
+        fake_driver.client.token = "secret-token"
+        fake_loop = MagicMock()
+        fake_loop.run_forever.side_effect = KeyboardInterrupt
+        fake_driver.init_websocket.return_value = fake_loop
+        backend.disconnect_callback = MagicMock()
+
+        with patch("err_backend_mattermost.err_backend_mattermost.Driver", return_value=fake_driver):
+            assert backend.serve_once() is True
+
+        fake_driver.login.assert_called_once()
+        fake_driver.init_websocket.assert_called_once_with(event_handler=backend.mattermost_event_handler)
+        backend.disconnect_callback.assert_called_once()
+
+
+class TestMattermostModels:
+    def test_person_properties_and_caching(self, backend):
+        backend.driver.users.get_user.return_value = {
+            "username": "alice",
+            "email": "alice@example.com",
+            "first_name": "Alice",
+            "last_name": "",
+        }
+        p1 = MattermostPerson(backend.driver, userid="u1", channelid="c1", teamid="t1")
+        p2 = MattermostPerson(backend.driver, userid="u1", channelid="c2", teamid="t1")
+        p3 = MattermostPerson(backend.driver, userid="u2", channelid="c1", teamid="t1")
+
+        assert p1.username == "alice"
+        assert p1.nick == "alice"
+        assert p1.person == "@alice"
+        assert p1.aclattr == "@alice"
+        assert str(p1) == "@alice"
+        assert p1.email == "alice@example.com"
+        assert p1.fullname == "Alice"
+        assert p1.client == "c1"
+        assert p1.domain == "https://mattermost.example.com:8065/api/v4"
+        assert p1 == p2
+        assert p1 != p3
+        assert p1 != "not-a-person"
+
+    def test_room_operations(self, backend):
+        with pytest.raises(ValueError):
+            MattermostRoom(name="a", channelid="1", teamid="t1", bot=backend)
+        with pytest.raises(ValueError):
+            MattermostRoom(name="a", bot=backend)
+
+        backend.driver.channels.get_channel_by_name.return_value = {
+            "id": "chan-1",
+            "name": "general",
+            "type": "P",
+            "header": "Topic text",
+            "purpose": "Purpose text",
+        }
+        room = MattermostRoom(name="~general", teamid="team-1", bot=backend)
+        assert room.name == "general"
+        assert room.id == "chan-1"
+        assert str(room) == "~general"
+        assert room.private is True
+        assert room.topic == "Topic text"
+        assert room.purpose == "Purpose text"
+
+        room.topic = "New topic"
+        backend.driver.channels.update_channel.assert_called_with(
+            channel_id="chan-1", options={"header": "New topic", "id": "chan-1"}
+        )
+
+        backend.driver.channels.remove_channel_member.side_effect = NotEnoughPermissions("denied")
+        with pytest.raises(RoomError):
+            room.leave()

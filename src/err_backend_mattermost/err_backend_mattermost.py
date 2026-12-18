@@ -1,32 +1,38 @@
+import asyncio
 import json
 import logging
 from functools import lru_cache
 
 from errbot.backends.base import (
+    AWAY,
+    ONLINE,
+    Card,
     Message,
     Presence,
-    ONLINE,
-    AWAY,
-    UserDoesNotExistError,
     RoomDoesNotExistError,
     RoomOccupant,
-    Card,
+    UserDoesNotExistError,
 )
 from errbot.core import ErrBot
 from errbot.rendering import md
 from errbot.utils import split_string_after
 from mattermostdriver import Driver
 from mattermostdriver.exceptions import (
-    InvalidOrMissingParameters,
-    NotEnoughPermissions,
     ContentTooLarge,
     FeatureDisabled,
+    InvalidOrMissingParameters,
     NoAccessTokenProvided,
+    NotEnoughPermissions,
 )
 
-from mattermostlib.mattermostPerson import MattermostPerson
-from mattermostlib.mattermostRoom import MattermostRoom
-from mattermostlib.mattermostRoomOccupant import MattermostRoomOccupant
+try:
+    from err_backend_mattermost.mattermostlib.mattermostPerson import MattermostPerson
+    from err_backend_mattermost.mattermostlib.mattermostRoom import MattermostRoom
+    from err_backend_mattermost.mattermostlib.mattermostRoomOccupant import MattermostRoomOccupant
+except ImportError:
+    from mattermostlib.mattermostPerson import MattermostPerson
+    from mattermostlib.mattermostRoom import MattermostRoom
+    from mattermostlib.mattermostRoomOccupant import MattermostRoomOccupant
 
 log = logging.getLogger("errbot.backends.mattermost")
 
@@ -71,6 +77,7 @@ class MattermostBackend(ErrBot):
             "user_added": [self._room_joined_event_handler],
             "user_removed": [self._room_left_event_handler],
         }
+        self._get_direct_channel_cached = lru_cache(maxsize=1024)(self._create_direct_channel)
 
     def set_message_size_limit(self, limit=16377, hard_limit=16383):
         """
@@ -138,11 +145,7 @@ class MattermostBackend(ErrBot):
 
         # In some cases (direct messages) team_id is an empty string
         if data["team_id"] != "" and self.teamid != data["team_id"]:
-            log.info(
-                "Message came from another team ({}), ignoring...".format(
-                    data["team_id"]
-                )
-            )
+            log.info("Message came from another team ({}), ignoring...".format(data["team_id"]))
             return
 
         broadcast = message["broadcast"]
@@ -167,6 +170,7 @@ class MattermostBackend(ErrBot):
         file_ids = None
         userid = None
 
+        post = {}
         if "post" in data:
             post = json.loads(data["post"])
             text = post["message"]
@@ -215,9 +219,7 @@ class MattermostBackend(ErrBot):
 
         # TODO: Slack handles bots here, but I am not sure if bot users is a concept in mattermost
         if channel_type == "D":
-            msg.frm = MattermostPerson(
-                self.driver, userid=userid, channelid=channelid, teamid=self.teamid
-            )
+            msg.frm = MattermostPerson(self.driver, userid=userid, channelid=channelid, teamid=self.teamid)
             msg.to = MattermostPerson(
                 self.driver,
                 userid=self.bot_identifier.userid,
@@ -234,11 +236,7 @@ class MattermostBackend(ErrBot):
             )
             msg.to = MattermostRoom(channel, teamid=self.teamid, bot=self)
         else:
-            log.warning(
-                "Unknown channel type '{}'! Unable to handle {}.".format(
-                    channel_type, channel
-                )
-            )
+            log.warning("Unknown channel type '{}'! Unable to handle {}.".format(channel_type, channel))
             return
 
         self.callback_message(msg)
@@ -255,10 +253,7 @@ class MattermostBackend(ErrBot):
         elif status == "away":
             status = AWAY
         else:
-            log.error(
-                "It appears the Mattermost API changed, I received an unknown status type %s"
-                % status
-            )
+            log.error("It appears the Mattermost API changed, I received an unknown status type %s" % status)
             status = ONLINE
         self.callback_presence(Presence(identifier=idd, status=status))
 
@@ -267,22 +262,20 @@ class MattermostBackend(ErrBot):
         self.connect_callback()
         self.callback_presence(Presence(identifier=self.bot_identifier, status=ONLINE))
 
-    @lru_cache(1024)
+    def _create_direct_channel(self, userid, other_user_id):
+        try:
+            return self.driver.channels.create_direct_message_channel(options=[userid, other_user_id])
+        except (InvalidOrMissingParameters, NotEnoughPermissions):
+            raise RoomDoesNotExistError(
+                "Could not find Direct Channel for users with ID {} and {}".format(userid, other_user_id)
+            )
+
     def get_direct_channel(self, userid, other_user_id):
         """
         Get the direct channel to another user.
         If it does not exist, it will be created.
         """
-        try:
-            return self.driver.channels.create_direct_message_channel(
-                options=[userid, other_user_id]
-            )
-        except (InvalidOrMissingParameters, NotEnoughPermissions):
-            raise RoomDoesNotExistError(
-                "Could not find Direct Channel for users with ID {} and {}".format(
-                    userid, other_user_id
-                )
-            )
+        return self._get_direct_channel_cached(userid, other_user_id)
 
     def build_identifier(self, txtrep):
         """
@@ -347,15 +340,15 @@ class MattermostBackend(ErrBot):
 
         self.token = self.driver.client.token
 
-        self.bot_identifier = MattermostPerson(
-            self.driver, userid=userid, teamid=self.teamid
-        )
+        self.bot_identifier = MattermostPerson(self.driver, userid=userid, teamid=self.teamid)
 
         # noinspection PyBroadException
         try:
-            loop = self.driver.init_websocket(
-                event_handler=self.mattermost_event_handler
-            )
+            try:
+                asyncio.get_event_loop()
+            except RuntimeError:
+                asyncio.set_event_loop(asyncio.new_event_loop())
+            loop = self.driver.init_websocket(event_handler=self.mattermost_event_handler)
             self.reset_reconnection_count()
             loop.run_forever()
         except KeyboardInterrupt:
@@ -378,15 +371,9 @@ class MattermostBackend(ErrBot):
         else:
             to_name = message.to.username
 
-            if isinstance(
-                message.to, RoomOccupant
-            ):  # private to a room occupant -> this is a divert to private !
-                log.debug(
-                    "This is a divert to private message, sending it directly to the user."
-                )
-                channel = self.get_direct_channel(
-                    self.userid, self.username_to_userid(to_name)
-                )
+            if isinstance(message.to, RoomOccupant):  # private to a room occupant -> this is a divert to private !
+                log.debug("This is a divert to private message, sending it directly to the user.")
+                channel = self.get_direct_channel(self.userid, self.username_to_userid(to_name))
                 to_channel_id = channel["id"]
             else:
                 to_channel_id = message.to.channelid
@@ -398,9 +385,7 @@ class MattermostBackend(ErrBot):
             to_name, to_channel_id = self._prepare_message(message)
 
             message_type = "direct" if message.is_direct else "channel"
-            log.debug(
-                "Sending %s message to %s (%s)" % (message_type, to_name, to_channel_id)
-            )
+            log.debug("Sending %s message to %s (%s)" % (message_type, to_name, to_channel_id))
 
             body = self.md.convert(message.body)
             log.debug("Message size: %d" % len(body))
@@ -421,8 +406,7 @@ class MattermostBackend(ErrBot):
                 )
         except (InvalidOrMissingParameters, NotEnoughPermissions):
             log.exception(
-                "An exception occurred while trying to send the following message "
-                "to %s: %s" % (to_name, message.body)
+                "An exception occurred while trying to send the following message to %s: %s" % (to_name, message.body)
             )
 
     def send_card(self, card: Card):
@@ -445,15 +429,10 @@ class MattermostBackend(ErrBot):
         attachment["text"] = card.body
 
         if card.color:
-            attachment["color"] = (
-                COLORS[card.color] if card.color in COLORS else card.color
-            )
+            attachment["color"] = COLORS[card.color] if card.color in COLORS else card.color
 
         if card.fields:
-            attachment["fields"] = [
-                {"title": key, "value": value, "short": True}
-                for key, value in card.fields
-            ]
+            attachment["fields"] = [{"title": key, "value": value, "short": True} for key, value in card.fields]
 
         data = {"attachments": [attachment]}
 
@@ -474,10 +453,7 @@ class MattermostBackend(ErrBot):
             FeatureDisabled,
             NoAccessTokenProvided,
         ):
-            log.exception(
-                "An exception occurred while trying to send a card to %s.[%s]"
-                % (to_humanreadable, card)
-            )
+            log.exception("An exception occurred while trying to send a card to %s.[%s]" % (to_humanreadable, card))
 
     def prepare_message_body(self, body, size_limit):
         """
@@ -534,11 +510,7 @@ class MattermostBackend(ErrBot):
         if private:
             response.to = message.frm
         else:
-            response.to = (
-                message.frm.room
-                if isinstance(message.frm, RoomOccupant)
-                else message.frm
-            )
+            response.to = message.frm.room if isinstance(message.frm, RoomOccupant) else message.frm
 
         if threaded:
             response.extras["root_id"] = message.extras.get("root_id")
@@ -565,11 +537,7 @@ class MattermostBackend(ErrBot):
 
     def channels(self, joined_only=False):
         channels = []
-        channels.extend(
-            self.driver.channels.get_channels_for_user(
-                user_id=self.userid, team_id=self.teamid
-            )
-        )
+        channels.extend(self.driver.channels.get_channels_for_user(user_id=self.userid, team_id=self.teamid))
         if not joined_only:
             public_channels = self.get_public_channels()
             for channel in public_channels:
@@ -581,33 +549,22 @@ class MattermostBackend(ErrBot):
         """Return public and private channels, but no direct channels"""
         rooms = self.channels(joined_only=True)
         channels = [channel for channel in rooms if channel["type"] != "D"]
-        return [
-            MattermostRoom(channelid=channel["id"], teamid=channel["team_id"], bot=self)
-            for channel in channels
-        ]
+        return [MattermostRoom(channelid=channel["id"], teamid=channel["team_id"], bot=self) for channel in channels]
 
     def channelid_to_channelname(self, channelid):
         """Convert the channelid in the current team to the channel name"""
         channel = self.driver.channels.get_channel(channel_id=channelid)
         if "name" not in channel:
             raise RoomDoesNotExistError(
-                "No channel with ID {} exists in team with ID {}".format(
-                    id, self.teamid
-                )
+                "No channel with ID {} exists in team with ID {}".format(channelid, self.teamid)
             )
         return channel["name"]
 
     def channelname_to_channelid(self, name):
         """Convert the channelname in the current team to the channel id"""
-        channel = self.driver.channels.get_channel_by_name(
-            team_id=self.teamid, channel_name=name
-        )
+        channel = self.driver.channels.get_channel_by_name(team_id=self.teamid, channel_name=name)
         if "id" not in channel:
-            raise RoomDoesNotExistError(
-                "No channel with name {} exists in team with ID {}".format(
-                    name, self.teamid
-                )
-            )
+            raise RoomDoesNotExistError("No channel with name {} exists in team with ID {}".format(name, self.teamid))
         return channel["id"]
 
     def __hash__(self):

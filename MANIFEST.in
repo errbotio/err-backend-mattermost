@@ -1,1 +1,1 @@
-include src/err-backend-mattermost/*.plug
+include src/err_backend_mattermost/*.plug
