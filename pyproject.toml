@@ -1,37 +1,62 @@
 [build-system]
-requires = [
-    "setuptools>=61.0"
-]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "err-backend-mattermost"
 version = "3.0.0"
-authors = [{ name="Errbot maintainers", email="noreply@errbot.io" }]
+authors = [{ name = "Errbot maintainers", email = "noreply@errbot.io" }]
 keywords = [
     "errbot",
     "mattermost",
 ]
 description = "Mattermost backend for Errbot"
 readme = "README.md"
-requires-python = ">=3.7"
-
-license = {text = "GPL-3.0"}
-
+requires-python = ">=3.12"
+license = "GPL-3.0-or-later"
 classifiers = [
-    "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "mattermostdriver>=7.3.2",
 ]
 
-dependencies = [
-    "mattermostdriver>=4.0",
+[project.optional-dependencies]
+dev = [
+    "errbot>=6.2.1",
+    "pre-commit>=4.0",
+    "pytest>=9.0",
+    "ruff>=0.15.0",
 ]
 
 [project.urls]
-"Documentaion" = "https://err-backend-mattermost.readthedocs.io/"
+Homepage = "https://github.com/errbotio/err-backend-mattermost"
+Repository = "https://github.com/errbotio/err-backend-mattermost"
+Documentation = "https://err-backend-mattermost.readthedocs.io/"
 "Bug Tracker" = "https://github.com/errbotio/err-backend-mattermost/issues"
 
+[project.entry-points."errbot.backend_plugins"]
+mattermost = "err_backend_mattermost:MattermostBackend"
+
 [tool.setuptools]
-# available as beta since setuptools version 61.0.0
 include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+err_backend_mattermost = ["*.plug"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]

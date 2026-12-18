@@ -1,9 +1,9 @@
 [Core]
 Name = Mattermost
-Module = err-backend-mattermost
+Module = err_backend_mattermost
 
 [Documentation]
 Description = Mattermost backend for Errbot.
 Author = Christian Plümer and Errbot backend contributors
 Version = 3.0.0
-Website = https://github.com/errbotio/errbot-mattermost-backend
+Website = https://github.com/errbotio/err-backend-mattermost
