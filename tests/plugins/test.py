@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 
-from errbot import BotPlugin, botcmd, webhook
 import re
+
+from errbot import BotPlugin, botcmd, webhook
 
 
 class TestPlugin(BotPlugin):
