@@ -2,6 +2,7 @@ import asyncio
 import importlib.metadata
 import json
 import logging
+import pickle
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,14 +14,18 @@ from errbot.backends.base import (
     ONLINE,
     Card,
     Message,
+    Person,
+    Room,
     RoomDoesNotExistError,
     RoomError,
+    RoomOccupant,
     UserDoesNotExistError,
 )
 from errbot.bootstrap import CORE_BACKENDS, bot_config_defaults
 from errbot.core import ErrBot
+from errbot.storage.shelf import ShelfStoragePlugin
 from errbot.utils import entry_point_plugins, find_roots
-from mattermostdriver.exceptions import InvalidOrMissingParameters, NotEnoughPermissions
+from mattermostdriver.exceptions import InvalidOrMissingParameters, NotEnoughPermissions, ResourceNotFound
 
 from err_backend_mattermost import MattermostBackend
 from err_backend_mattermost.mattermostlib.mattermostPerson import MattermostPerson
@@ -376,3 +381,211 @@ class TestMattermostModels:
         backend.driver.channels.remove_channel_member.side_effect = NotEnoughPermissions("denied")
         with pytest.raises(RoomError):
             room.leave()
+
+
+class TestIdentifierCompliance:
+    def _configure_lookup_mocks(self, backend):
+        users_by_id = {
+            "bot-1": {"id": "bot-1", "username": "errbot"},
+            "user-1": {"id": "user-1", "username": "alice"},
+            "user-2": {"id": "user-2", "username": "bob"},
+        }
+        users_by_name = {u["username"]: u for u in users_by_id.values()}
+        channels_by_id = {
+            "chan-1": {"id": "chan-1", "name": "town-square", "type": "O"},
+            "chan-2": {"id": "chan-2", "name": "off-topic", "type": "P"},
+        }
+        channels_by_name = {c["name"]: c for c in channels_by_id.values()}
+
+        backend.driver.users.get_user.side_effect = lambda user_id: users_by_id.get(user_id, {})
+        backend.driver.users.get_user_by_username.side_effect = lambda username: users_by_name.get(username)
+        backend.driver.channels.get_channel.side_effect = lambda channel_id: channels_by_id.get(channel_id, {})
+        backend.driver.channels.get_channel_by_name.side_effect = lambda team_id, channel_name: channels_by_name.get(
+            channel_name, {}
+        )
+        backend.driver.channels.create_direct_message_channel.side_effect = lambda options: {"id": "dm-1"}
+
+    def test_build_identifier_round_trips(self, backend):
+        self._configure_lookup_mocks(backend)
+
+        person = MattermostPerson(backend.driver, userid="user-1", channelid="dm-1", teamid="team-1")
+        built_person = backend.build_identifier(str(person))
+        assert isinstance(built_person, MattermostPerson)
+        assert not isinstance(built_person, RoomOccupant)
+        assert built_person == person
+        assert person == built_person
+        assert str(built_person) == "@alice"
+
+        bot_person = MattermostPerson(backend.driver, userid="bot-1", channelid="dm-1", teamid="team-1")
+        backend.driver.channels.create_direct_message_channel.reset_mock()
+        built_bot = backend.build_identifier(str(bot_person))
+        assert isinstance(built_bot, MattermostPerson)
+        assert built_bot == bot_person
+        assert built_bot == backend.bot_identifier
+        backend.driver.channels.create_direct_message_channel.assert_not_called()
+
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+        built_room = backend.build_identifier(str(room))
+        assert isinstance(built_room, MattermostRoom)
+        assert isinstance(built_room, Room)
+        assert built_room == room
+        assert room == built_room
+        assert str(built_room) == "~town-square"
+
+        occupant = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
+        )
+        assert str(occupant) == "~town-square/alice"
+        built_occupant = backend.build_identifier(str(occupant))
+        assert isinstance(built_occupant, MattermostRoomOccupant)
+        assert isinstance(built_occupant, RoomOccupant)
+        assert isinstance(built_occupant, Person)
+        assert built_occupant == occupant
+        assert occupant == built_occupant
+        assert built_occupant.room == room
+
+        built_occupant_at = backend.build_identifier("~town-square/@alice")
+        assert built_occupant_at == occupant
+
+    @pytest.mark.parametrize("bad_id", ["", "   ", "~", "@", "~/", "~town-square/", "~/alice", "~town-square/@"])
+    def test_build_identifier_rejects_invalid_strings(self, backend, bad_id):
+        with pytest.raises(ValueError):
+            backend.build_identifier(bad_id)
+
+    def test_query_room_by_tilde_name_plain_name_and_channel_id(self, backend):
+        self._configure_lookup_mocks(backend)
+
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+
+        by_str = backend.query_room(str(room))
+        assert isinstance(by_str, MattermostRoom)
+        assert by_str == room
+        assert room == by_str
+
+        by_name = backend.query_room("town-square")
+        assert by_name == room
+
+        by_id = backend.query_room("chan-1")
+        assert by_id == room
+        assert by_id.name == "town-square"
+
+        new_room = backend.query_room("brand-new-channel")
+        assert isinstance(new_room, MattermostRoom)
+        assert new_room.name == "brand-new-channel"
+        assert new_room._id is None
+
+    def test_resource_not_found_maps_to_errbot_errors(self, backend):
+        backend.driver.users.get_user_by_username.side_effect = ResourceNotFound("missing")
+        with pytest.raises(UserDoesNotExistError):
+            backend.username_to_userid("nobody")
+
+        backend.driver.channels.get_channel.side_effect = ResourceNotFound("missing")
+        with pytest.raises(RoomDoesNotExistError):
+            backend.channelid_to_channelname("bad-id")
+
+        backend.driver.channels.get_channel_by_name.side_effect = ResourceNotFound("missing")
+        with pytest.raises(RoomDoesNotExistError):
+            backend.channelname_to_channelid("bad-name")
+
+    def test_identifier_equality_symmetry(self, backend):
+        self._configure_lookup_mocks(backend)
+
+        person = MattermostPerson(backend.driver, userid="user-1", channelid="dm-1", teamid="team-1")
+        room1 = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+        room2 = MattermostRoom(channelid="chan-2", teamid="team-1", bot=backend)
+        occ_r1_u1 = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
+        )
+        occ_r2_u1 = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-2", bot=backend
+        )
+        occ_r1_u2 = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-2", channelid="chan-1", bot=backend
+        )
+
+        assert person != occ_r1_u1
+        assert occ_r1_u1 != person
+        assert not (person == occ_r1_u1)
+        assert not (occ_r1_u1 == person)
+        assert person != room1
+        assert room1 != person
+        assert occ_r1_u1 != room1
+        assert room1 != occ_r1_u1
+
+        assert occ_r1_u1 != occ_r2_u1
+        assert occ_r1_u1 != occ_r1_u2
+        assert room1 != room2
+
+        uncreated_a = MattermostRoom(name="future-room", teamid="team-1", bot=backend)
+        uncreated_b = MattermostRoom(name="future-room", teamid="team-1", bot=backend)
+        uncreated_c = MattermostRoom(name="other-room", teamid="team-1", bot=backend)
+        assert uncreated_a == uncreated_b
+        assert uncreated_a != uncreated_c
+
+    @pytest.mark.parametrize("protocol", [2, pickle.HIGHEST_PROTOCOL])
+    def test_pickle_round_trip_all_identifiers(self, backend, protocol):
+        self._configure_lookup_mocks(backend)
+
+        person = MattermostPerson(backend.driver, userid="user-1", channelid="dm-1", teamid="team-1")
+        assert str(person) == "@alice"
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+        uncreated_room = MattermostRoom(name="future-room", teamid="team-1", bot=backend)
+        occupant = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
+        )
+        assert str(occupant) == "~town-square/alice"
+
+        for ident in (person, room, uncreated_room, occupant):
+            unpickled = pickle.loads(pickle.dumps(ident, protocol=protocol))
+            assert unpickled == ident
+            assert ident == unpickled
+            assert not (ident != unpickled)
+            assert str(unpickled) == str(ident)
+
+        # Unpickled objects with no driver/bot should degrade safely
+        uncached_person = MattermostPerson(backend.driver, userid="user-2", channelid="dm-2", teamid="team-1")
+        restored_person = pickle.loads(pickle.dumps(uncached_person, protocol=protocol))
+        assert restored_person == uncached_person
+        assert restored_person.username == "<user-2>"
+        assert restored_person.email == ""
+        assert restored_person.fullname == ""
+        assert restored_person.domain == ""
+
+        restored_room = pickle.loads(pickle.dumps(room, protocol=protocol))
+        assert restored_room._bot is None
+        assert restored_room.driver is None
+        with pytest.raises(RoomError):
+            _ = restored_room.private
+
+    def test_shelf_storage_plugin_round_trip(self, backend, bot_config):
+        self._configure_lookup_mocks(backend)
+
+        person = MattermostPerson(backend.driver, userid="user-1", channelid="dm-1", teamid="team-1")
+        bot_person = MattermostPerson(backend.driver, userid="bot-1", channelid="dm-1", teamid="team-1")
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+        occupant = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
+        )
+
+        # Trigger str() before storing as Errbot plugins and BackendTester do
+        assert str(person) == "@alice"
+        assert str(bot_person) == "@errbot"
+        assert str(room) == "~town-square"
+        assert str(occupant) == "~town-square/alice"
+
+        storage = ShelfStoragePlugin(bot_config).open("mattermost_compliance")
+        try:
+            for key, ident in [
+                ("person", person),
+                ("bot", bot_person),
+                ("room", room),
+                ("occupant", occupant),
+            ]:
+                storage.set(key, ident)
+                loaded = storage.get(key)
+                assert loaded == ident
+                assert ident == loaded
+                assert not (ident != loaded)
+                assert str(loaded) == str(ident)
+        finally:
+            storage.close()
