@@ -21,6 +21,8 @@ class MattermostRoom(Room):
     def __init__(self, name=None, channelid=None, teamid=None, bot=None):
         if channelid is not None and name is not None:
             raise ValueError("channelid and name are mutually exclusive")
+        if channelid is None and name is None:
+            raise ValueError("Either name or channelid is required")
         if teamid is None:
             raise ValueError("teamid is not optional")
 
@@ -43,6 +45,15 @@ class MattermostRoom(Room):
         self._bot = bot
         self.driver = bot.driver
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_bot"] = None
+        state["driver"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
     @property
     def teamid(self):
         return self._teamid
@@ -63,6 +74,8 @@ class MattermostRoom(Room):
 
     @property
     def _channel(self):
+        if self.driver is None:
+            raise RoomError("Mattermost backend is not connected.")
         channel = self.driver.channels.get_channel_by_name(team_id=self.teamid, channel_name=self.name)
         if "status_code" in channel and channel["status_code"] != 200:
             raise RoomDoesNotExistError("{}: {}".format(channel["status_code"], channel["message"]))
@@ -219,4 +232,6 @@ class MattermostRoom(Room):
     def __eq__(self, other):
         if not isinstance(other, MattermostRoom):
             return False
-        return self.id == other.id
+        if self._id is not None and other._id is not None:
+            return self._id == other._id
+        return self._name == other._name and self._teamid == other._teamid

@@ -23,6 +23,7 @@ from mattermostdriver.exceptions import (
     InvalidOrMissingParameters,
     NoAccessTokenProvided,
     NotEnoughPermissions,
+    ResourceNotFound,
 )
 
 try:
@@ -97,8 +98,11 @@ class MattermostBackend(ErrBot):
     def username_to_userid(self, name):
         """Converts a name prefixed with @ to the userid"""
         name = name.lstrip("@")
-        user = self.driver.users.get_user_by_username(username=name)
-        if user is None:
+        try:
+            user = self.driver.users.get_user_by_username(username=name)
+        except ResourceNotFound:
+            user = None
+        if user is None or "id" not in user:
             raise UserDoesNotExistError("Cannot find user {}".format(name))
         return user["id"]
 
@@ -218,8 +222,15 @@ class MattermostBackend(ErrBot):
             msg.extras["attachments"] = file_ids
 
         # TODO: Slack handles bots here, but I am not sure if bot users is a concept in mattermost
+        sender_name = data.get("sender_name")
         if channel_type == "D":
-            msg.frm = MattermostPerson(self.driver, userid=userid, channelid=channelid, teamid=self.teamid)
+            msg.frm = MattermostPerson(
+                self.driver,
+                userid=userid,
+                channelid=channelid,
+                teamid=self.teamid,
+                username=sender_name,
+            )
             msg.to = MattermostPerson(
                 self.driver,
                 userid=self.bot_identifier.userid,
@@ -233,6 +244,7 @@ class MattermostBackend(ErrBot):
                 channelid=channelid,
                 teamid=self.teamid,
                 bot=self,
+                username=sender_name,
             )
             msg.to = MattermostRoom(channel, teamid=self.teamid, bot=self)
         else:
@@ -280,37 +292,70 @@ class MattermostBackend(ErrBot):
     def build_identifier(self, txtrep):
         """
         Convert a textual representation into a
-           :class:`~MattermostPerson` or :class:`~MattermostRoom`
+           :class:`~MattermostPerson`, :class:`~MattermostRoom`, or :class:`~MattermostRoomOccupant`
 
         Supports strings with the following formats::
 
                 @username
                 ~channelname
-                channelid
+                ~channelname/username
+                userid
         """
         txtrep = txtrep.strip()
+        if not txtrep:
+            raise ValueError("Invalid or unsupported Mattermost identifier: %s" % txtrep)
+
         if txtrep.startswith("~"):
-            # Channel
-            channelid = self.channelname_to_channelid(txtrep[1:])
-            if channelid is not None:
-                return MattermostRoom(channelid=channelid, teamid=self.teamid, bot=self)
-        else:
-            # Assuming either a channelid or a username
-            if txtrep.startswith("@"):
-                # Username
-                userid = self.username_to_userid(txtrep[1:])
+            body = txtrep[1:]
+            if "/" in body:
+                channelname, username = body.split("/", 1)
+                username = username.lstrip("@")
+                if not channelname or not username:
+                    raise ValueError("Invalid or unsupported Mattermost identifier: %s" % txtrep)
+                channelid = self.channelname_to_channelid(channelname)
+                userid = self.username_to_userid(username)
+                if channelid is not None and userid is not None:
+                    return MattermostRoomOccupant(
+                        self.driver,
+                        teamid=self.teamid,
+                        userid=userid,
+                        channelid=channelid,
+                        bot=self,
+                        username=username,
+                    )
             else:
-                # Channelid
+                if not body:
+                    raise ValueError("Invalid or unsupported Mattermost identifier: %s" % txtrep)
+                channelid = self.channelname_to_channelid(body)
+                if channelid is not None:
+                    return MattermostRoom(channelid=channelid, teamid=self.teamid, bot=self)
+        else:
+            username = None
+            if txtrep.startswith("@"):
+                username = txtrep[1:]
+                if not username:
+                    raise ValueError("Invalid or unsupported Mattermost identifier: %s" % txtrep)
+                userid = self.username_to_userid(username)
+            else:
                 userid = txtrep
 
             if userid is not None:
+                if self.bot_identifier is not None and userid == self.bot_identifier.userid:
+                    return MattermostPerson(
+                        self.driver,
+                        userid=userid,
+                        channelid=self.bot_identifier.channelid,
+                        teamid=self.teamid,
+                        username=username,
+                    )
                 return MattermostPerson(
                     self.driver,
                     userid=userid,
                     channelid=self.get_direct_channel(self.userid, userid)["id"],
                     teamid=self.teamid,
+                    username=username,
                 )
-        raise Exception("Invalid or unsupported Mattermost identifier: %s" % txtrep)
+        raise ValueError("Invalid or unsupported Mattermost identifier: %s" % txtrep)
 
     def mentions_build_identifier(self, mentions):
         identifier = []
@@ -498,7 +543,17 @@ class MattermostBackend(ErrBot):
 
     def query_room(self, room):
         """Room can either be a name or a channelid"""
-        return MattermostRoom(room, teamid=self.teamid, bot=self)
+        room = room.strip()
+        if room.startswith("~"):
+            return MattermostRoom(name=room, teamid=self.teamid, bot=self)
+
+        mm_room = MattermostRoom(name=room, teamid=self.teamid, bot=self)
+        if mm_room._id is None:
+            try:
+                return MattermostRoom(channelid=room, teamid=self.teamid, bot=self)
+            except RoomDoesNotExistError:
+                pass
+        return mm_room
 
     def prefix_groupchat_reply(self, message: Message, identifier):
         super().prefix_groupchat_reply(message, identifier)
@@ -553,7 +608,10 @@ class MattermostBackend(ErrBot):
 
     def channelid_to_channelname(self, channelid):
         """Convert the channelid in the current team to the channel name"""
-        channel = self.driver.channels.get_channel(channel_id=channelid)
+        try:
+            channel = self.driver.channels.get_channel(channel_id=channelid)
+        except ResourceNotFound:
+            channel = {}
         if "name" not in channel:
             raise RoomDoesNotExistError(
                 "No channel with ID {} exists in team with ID {}".format(channelid, self.teamid)
@@ -562,7 +620,10 @@ class MattermostBackend(ErrBot):
 
     def channelname_to_channelid(self, name):
         """Convert the channelname in the current team to the channel id"""
-        channel = self.driver.channels.get_channel_by_name(team_id=self.teamid, channel_name=name)
+        try:
+            channel = self.driver.channels.get_channel_by_name(team_id=self.teamid, channel_name=name)
+        except ResourceNotFound:
+            channel = {}
         if "id" not in channel:
             raise RoomDoesNotExistError("No channel with name {} exists in team with ID {}".format(name, self.teamid))
         return channel["id"]
