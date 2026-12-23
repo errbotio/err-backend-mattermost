@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+  - Migrate from `mattermostdriver` to `mattermostautodriver` and enable WebSocket keepalive reconnection (#57, #62, #65).
+
 ### Fixed
   - Fix identifier round-tripping, equality/hashing, and `pickle`/`ShelfStoragePlugin` compliance (#14, #64).
 
