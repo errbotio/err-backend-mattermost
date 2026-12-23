@@ -6,7 +6,7 @@ from errbot.backends.base import (
     RoomError,
     UserDoesNotExistError,
 )
-from mattermostdriver.exceptions import (
+from mattermostautodriver.exceptions import (
     InvalidOrMissingParameters,
     NotEnoughPermissions,
     ResourceNotFound,
@@ -79,7 +79,7 @@ class MattermostRoom(Room):
     @property
     def exists(self):
         channels = []
-        channels.extend(self.driver.channels.get_channels_for_user(user_id="me", team_id=self.teamid))
+        channels.extend(self.driver.channels.get_channels_for_team_for_user(user_id="me", team_id=self.teamid))
         public_channels = self._bot.get_public_channels()
         for channel in public_channels:
             if channel not in channels:
@@ -88,7 +88,7 @@ class MattermostRoom(Room):
 
     @property
     def joined(self):
-        channels = self.driver.channels.get_channels_for_user(user_id="me", team_id=self.teamid)
+        channels = self.driver.channels.get_channels_for_team_for_user(user_id="me", team_id=self.teamid)
         return len([c for c in channels if c["name"] == self.name]) > 0
 
     @property
@@ -100,7 +100,7 @@ class MattermostRoom(Room):
 
     @topic.setter
     def topic(self, topic):
-        self.driver.channels.update_channel(channel_id=self.id, options={"header": topic, "id": self.id})
+        self.driver.channels.update_channel(channel_id=self.id, id=self.id, header=topic)
 
     @property
     def purpose(self):
@@ -111,16 +111,16 @@ class MattermostRoom(Room):
 
     @purpose.setter
     def purpose(self, purpose):
-        self.driver.channels.update_channel(channel_id=self.id, options={"purpose": purpose, "id": self.id})
+        self.driver.channels.update_channel(channel_id=self.id, id=self.id, purpose=purpose)
 
     @property
     def occupants(self):
-        member_count = self.driver.channels.get_channel_statistics(channel_id=self.id)["member_count"]
+        member_count = self.driver.channels.get_channel_stats(channel_id=self.id)["member_count"]
         members = []
         user_page_limit = 200
-        for start in range(0, member_count, user_page_limit):
+        for page, _start in enumerate(range(0, member_count, user_page_limit)):
             member_part = self.driver.channels.get_channel_members(
-                channel_id=self.id, params={"page": start, "per_page": user_page_limit}
+                channel_id=self.id, page=page, per_page=user_page_limit
             )
             members.extend(member_part)
 
@@ -145,12 +145,10 @@ class MattermostRoom(Room):
             log.info("Creating public channel {}".format(str(self)))
         try:
             self.driver.channels.create_channel(
-                options={
-                    "team_id": self.teamid,
-                    "name": self.name,
-                    "display_name": self.name,
-                    "type": channel_type,
-                }
+                team_id=self.teamid,
+                name=self.name,
+                display_name=self.name,
+                type=channel_type,
             )
             self.driver.channels.get_channel_by_name(team_id=self.teamid, channel_name=self.name)
             self._bot.callback_room_joined(self)
@@ -163,7 +161,7 @@ class MattermostRoom(Room):
             self.create()  # This always creates a public room!
         log.info("Joining channel {} ({})".format(str(self), self.id))
         try:
-            self.driver.channels.add_user(channel_id=self.id, options={"user_id": self.userid})
+            self.driver.channels.add_channel_member(channel_id=self.id, user_id=self.userid)
             self._bot.callback_room_joined(self)
         except (InvalidOrMissingParameters, NotEnoughPermissions) as e:
             raise RoomError(e)
@@ -171,7 +169,7 @@ class MattermostRoom(Room):
     def leave(self, reason: str = None):
         log.info("Leaving channel {} ({})".format(str(self), self.id))
         try:
-            self.driver.channels.remove_channel_member(channel_id=self.id, user_id=self.userid)
+            self.driver.channels.remove_user_from_channel(channel_id=self.id, user_id=self.userid)
             self._bot.callback_room_left(self)
         except (InvalidOrMissingParameters, NotEnoughPermissions) as e:
             raise RoomError(e)
@@ -189,15 +187,13 @@ class MattermostRoom(Room):
         user_count = self.driver.teams.get_team_stats(team_id=self.teamid)["total_member_count"]
         user_page_limit = 200
         users_not_in_channel = []
-        for start in range(0, user_count, user_page_limit):
+        for page, _start in enumerate(range(0, user_count, user_page_limit)):
             users_not_in_channel.extend(
                 self.driver.users.get_users(
-                    params={
-                        "page": start,
-                        "per_page": user_page_limit,
-                        "in_team": self.teamid,
-                        "not_in_channel": self.id,
-                    }
+                    page=page,
+                    per_page=user_page_limit,
+                    in_team=self.teamid,
+                    not_in_channel=self.id,
                 )
             )
         users = {}
@@ -209,7 +205,7 @@ class MattermostRoom(Room):
             log.info("Inviting {} into {} ({})".format(user, str(self), self.id))
 
             try:
-                self.driver.channels.add_user(channel_id=self.id, options={"user_id": users[user]})
+                self.driver.channels.add_channel_member(channel_id=self.id, user_id=users[user])
             except (InvalidOrMissingParameters, NotEnoughPermissions):
                 raise RoomError("Unable to invite {} to channel {} ({})".format(user, str(self), self.id))
 

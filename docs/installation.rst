@@ -9,9 +9,8 @@ Requirements
 ------------------------------------------------------------------------
 
  - Mattermost with APIv4
- - Python >= 3.7
- - websockets 3.2
- - `mattermostdriver <https://github.com/Vaelor/python-mattermost-driver>`_ > 4.0
+ - Python >= 3.12
+ - `mattermostautodriver <https://github.com/embl-bio-it/python-mattermost-autodriver>`_ >= 11.11.1
 
 
 Python Virtual Environment

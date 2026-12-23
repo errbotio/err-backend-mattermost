@@ -61,6 +61,7 @@ BOT_IDENTITY = {
     "scheme": "https",  # Default: "https"
     "port": 8065,  # Default: 8065
     "timeout": 30,  # Default: 30 seconds
+    "keepalive": True,  # Default: True (automatically reconnect websocket)
     "cards_hook": "incomingWebhookId",  # Needed for cards/attachments
 }
 ```
