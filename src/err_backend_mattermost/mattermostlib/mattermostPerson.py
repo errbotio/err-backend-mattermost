@@ -84,7 +84,7 @@ class MattermostPerson(Person):
         fullname += " {}".format(user.get("last_name", ""))
         if fullname == "{} ".format(user.get("first_name", "")):
             log.warning("No surname for user with ID {}".format(self._userid))
-            fullname.strip()
+            fullname = fullname.strip()
 
         return f"{fullname}"
 

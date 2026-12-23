@@ -1,5 +1,7 @@
 import logging
+
 from errbot.backends.base import RoomOccupant
+
 from .mattermostPerson import MattermostPerson
 
 log = logging.getLogger("errbot.backends.mattermost.roomOccupant")
@@ -30,9 +32,6 @@ class MattermostRoomOccupant(RoomOccupant, MattermostPerson):
 
     def __eq__(self, other):
         if not isinstance(other, RoomOccupant):
-            log.warning(
-                "tried to compare a MattermostRoomOccupant with"
-                f" a MattermostPerson {self} vs {other}"
-            )
+            log.warning(f"tried to compare a MattermostRoomOccupant with a MattermostPerson {self} vs {other}")
             return False
         return other.room.id == self.room.id and other.userid == self.userid
