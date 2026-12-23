@@ -16,8 +16,8 @@ from errbot.backends.base import (
 from errbot.core import ErrBot
 from errbot.rendering import md
 from errbot.utils import split_string_after
-from mattermostdriver import Driver
-from mattermostdriver.exceptions import (
+from mattermostautodriver import TypedDriver
+from mattermostautodriver.exceptions import (
     ContentTooLarge,
     FeatureDisabled,
     InvalidOrMissingParameters,
@@ -65,6 +65,7 @@ class MattermostBackend(ErrBot):
         self.url = identity.get("server").rstrip("/")
         self.insecure = identity.get("insecure", False)
         self.timeout = identity.get("timeout", DEFAULT_TIMEOUT)
+        self.keepalive = identity.get("keepalive", True)
         self.teamid = ""
         self.token = ""
         self.bot_identifier = None
@@ -259,12 +260,13 @@ class MattermostBackend(ErrBot):
 
     def _hello_event_handler(self, message):
         """Event handler for the 'hello' event"""
+        self.reset_reconnection_count()
         self.connect_callback()
         self.callback_presence(Presence(identifier=self.bot_identifier, status=ONLINE))
 
     def _create_direct_channel(self, userid, other_user_id):
         try:
-            return self.driver.channels.create_direct_message_channel(options=[userid, other_user_id])
+            return self.driver.channels.create_direct_channel(options=[userid, other_user_id])
         except (InvalidOrMissingParameters, NotEnoughPermissions):
             raise RoomDoesNotExistError(
                 "Could not find Direct Channel for users with ID {} and {}".format(userid, other_user_id)
@@ -320,13 +322,14 @@ class MattermostBackend(ErrBot):
         return identifier
 
     def serve_once(self):
-        self.driver = Driver(
-            {
+        self.driver = TypedDriver(
+            options={
                 "scheme": self._scheme,
                 "url": self.url,
                 "port": self._port,
                 "verify": not self.insecure,
                 "timeout": self.timeout,
+                "keepalive": self.keepalive,
                 "login_id": self._login,
                 "password": self._password,
                 "token": self._personal_access_token,
@@ -335,7 +338,7 @@ class MattermostBackend(ErrBot):
         )
         self.driver.login()
 
-        self.teamid = self.driver.teams.get_team_by_name(name=self.team)["id"]
+        self.teamid = self.driver.teams.get_team_by_name(team_name=self.team)["id"]
         userid = self.driver.users.get_user(user_id="me")["id"]
 
         self.token = self.driver.client.token
@@ -348,9 +351,7 @@ class MattermostBackend(ErrBot):
                 asyncio.get_event_loop()
             except RuntimeError:
                 asyncio.set_event_loop(asyncio.new_event_loop())
-            loop = self.driver.init_websocket(event_handler=self.mattermost_event_handler)
-            self.reset_reconnection_count()
-            loop.run_forever()
+            self.driver.init_websocket(event_handler=self.mattermost_event_handler)
         except KeyboardInterrupt:
             log.info("Interrupt received, shutting down..")
             return True
@@ -398,11 +399,9 @@ class MattermostBackend(ErrBot):
 
             for part in parts:
                 self.driver.posts.create_post(
-                    options={
-                        "channel_id": to_channel_id,
-                        "message": part,
-                        "root_id": root_id,
-                    }
+                    channel_id=to_channel_id,
+                    message=part,
+                    root_id=root_id,
                 )
         except (InvalidOrMissingParameters, NotEnoughPermissions):
             log.exception(
@@ -445,7 +444,7 @@ class MattermostBackend(ErrBot):
             # We need to send a webhook - mattermost has no api endpoint for attachments/cards
             # For this reason, we need to build our own url, since we need /hooks and not /api/v4
             # Todo: Reminder to check if this is still the case
-            self.driver.webhooks.call_webhook(self.cards_hook, options=data)
+            self.driver.client.call_webhook(self.cards_hook, options=data)
         except (
             InvalidOrMissingParameters,
             NotEnoughPermissions,
@@ -493,7 +492,10 @@ class MattermostBackend(ErrBot):
         return self.bot_identifier.userid == message.frm.userid
 
     def shutdown(self):
-        self.driver.logout()
+        if self.driver is not None:
+            self.driver.disconnect()
+            self.driver.logout()
+            self.driver.close()
         super().shutdown()
 
     def query_room(self, room):
@@ -514,7 +516,7 @@ class MattermostBackend(ErrBot):
 
         if threaded:
             response.extras["root_id"] = message.extras.get("root_id")
-            self.driver.posts.get_post(message.extras.get("root_id"))
+            self.driver.posts.get_post(post_id=message.extras.get("root_id"))
             response.parent = message
 
         return response
@@ -524,9 +526,10 @@ class MattermostBackend(ErrBot):
         page = 0
         channel_page_limit = 200
         while True:
-            channel_list = self.driver.channels.get_public_channels(
+            channel_list = self.driver.channels.get_public_channels_for_team(
                 team_id=self.teamid,
-                params={"page": page, "per_page": channel_page_limit},
+                page=page,
+                per_page=channel_page_limit,
             )
             if len(channel_list) == 0:
                 break
@@ -537,7 +540,7 @@ class MattermostBackend(ErrBot):
 
     def channels(self, joined_only=False):
         channels = []
-        channels.extend(self.driver.channels.get_channels_for_user(user_id=self.userid, team_id=self.teamid))
+        channels.extend(self.driver.channels.get_channels_for_team_for_user(user_id=self.userid, team_id=self.teamid))
         if not joined_only:
             public_channels = self.get_public_channels()
             for channel in public_channels:

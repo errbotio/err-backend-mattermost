@@ -4,7 +4,7 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 from errbot.backend_plugin_manager import BackendPluginManager
@@ -20,7 +20,8 @@ from errbot.backends.base import (
 from errbot.bootstrap import CORE_BACKENDS, bot_config_defaults
 from errbot.core import ErrBot
 from errbot.utils import entry_point_plugins, find_roots
-from mattermostdriver.exceptions import InvalidOrMissingParameters, NotEnoughPermissions
+from mattermostautodriver import TypedDriver
+from mattermostautodriver.exceptions import InvalidOrMissingParameters, NotEnoughPermissions
 
 from err_backend_mattermost import MattermostBackend
 from err_backend_mattermost.mattermostlib.mattermostPerson import MattermostPerson
@@ -60,14 +61,28 @@ def bot_config(tmp_path):
 @pytest.fixture
 def backend(bot_config):
     mm = MattermostBackend(bot_config)
-    mm.driver = MagicMock()
+    real_driver = TypedDriver(
+        options={
+            "scheme": "https",
+            "url": "mattermost.example.com",
+            "port": 8065,
+            "token": "secret-token",
+        }
+    )
+    mm.driver = create_autospec(real_driver, instance=True)
     mm.driver.options = {
         "scheme": "https",
         "url": "mattermost.example.com",
         "port": 8065,
     }
+    mm.driver.client = create_autospec(real_driver.client, instance=True)
     mm.driver.client.url = "https://mattermost.example.com:8065/api/v4"
     mm.driver.client.token = "secret-token"
+    mm.driver.users = create_autospec(real_driver.users, instance=True)
+    mm.driver.teams = create_autospec(real_driver.teams, instance=True)
+    mm.driver.channels = create_autospec(real_driver.channels, instance=True)
+    mm.driver.posts = create_autospec(real_driver.posts, instance=True)
+    real_driver.close()
     mm.teamid = "team-1"
     mm.bot_identifier = MattermostPerson(mm.driver, userid="bot-1", teamid="team-1")
     mm.plugin_manager = MagicMock()
@@ -130,7 +145,7 @@ class TestMattermostBackend:
 
     def test_build_identifier_user_and_room(self, backend):
         backend.driver.users.get_user_by_username.return_value = {"id": "user-1"}
-        backend.driver.channels.create_direct_message_channel.return_value = {"id": "dm-1"}
+        backend.driver.channels.create_direct_channel.return_value = {"id": "dm-1"}
         person = backend.build_identifier("@alice")
         assert isinstance(person, MattermostPerson)
         assert person.userid == "user-1"
@@ -148,7 +163,9 @@ class TestMattermostBackend:
         assert room.name == "town-square"
 
     def test_get_direct_channel_error(self, backend):
-        backend.driver.channels.create_direct_message_channel.side_effect = InvalidOrMissingParameters("bad")
+        backend.driver.channels.create_direct_channel.side_effect = InvalidOrMissingParameters(
+            "bad", "err-id", "req-id", False
+        )
         with pytest.raises(RoomDoesNotExistError):
             backend.get_direct_channel("bot-1", "bad-user")
 
@@ -172,16 +189,16 @@ class TestMattermostBackend:
         backend.send_message(msg)
 
         backend.driver.posts.create_post.assert_called_once()
-        options = backend.driver.posts.create_post.call_args.kwargs["options"]
-        assert options["channel_id"] == "dm-1"
-        assert options["root_id"] == "root-1"
-        assert "hello" in options["message"]
+        kwargs = backend.driver.posts.create_post.call_args.kwargs
+        assert kwargs["channel_id"] == "dm-1"
+        assert kwargs["root_id"] == "root-1"
+        assert "hello" in kwargs["message"]
 
     def test_send_message_divert_to_private_from_room_occupant(self, backend):
         backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
         backend.driver.users.get_user.return_value = {"username": "alice"}
         backend.driver.users.get_user_by_username.return_value = {"id": "user-1"}
-        backend.driver.channels.create_direct_message_channel.return_value = {"id": "dm-9"}
+        backend.driver.channels.create_direct_channel.return_value = {"id": "dm-9"}
 
         occupant = MattermostRoomOccupant(
             backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
@@ -191,8 +208,8 @@ class TestMattermostBackend:
         msg.to = occupant
 
         backend.send_message(msg)
-        options = backend.driver.posts.create_post.call_args.kwargs["options"]
-        assert options["channel_id"] == "dm-9"
+        kwargs = backend.driver.posts.create_post.call_args.kwargs
+        assert kwargs["channel_id"] == "dm-9"
 
     def test_send_card(self, backend):
         backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
@@ -209,9 +226,9 @@ class TestMattermostBackend:
 
         backend.send_card(card)
 
-        backend.driver.webhooks.call_webhook.assert_called_once()
-        hook_id = backend.driver.webhooks.call_webhook.call_args.args[0]
-        options = backend.driver.webhooks.call_webhook.call_args.kwargs["options"]
+        backend.driver.client.call_webhook.assert_called_once()
+        hook_id = backend.driver.client.call_webhook.call_args.args[0]
+        options = backend.driver.client.call_webhook.call_args.kwargs["options"]
         assert hook_id == "hook-123"
         assert options["channel"] == "general"
         assert options["attachments"][0]["color"] == "#008000"
@@ -225,7 +242,7 @@ class TestMattermostBackend:
         backend.callback_room_joined = MagicMock()
         backend.callback_room_left = MagicMock()
 
-        backend.driver.channels.create_direct_message_channel.return_value = {"id": "dm-2"}
+        backend.driver.channels.create_direct_channel.return_value = {"id": "dm-2"}
 
         post_payload = json.dumps(
             {
@@ -276,7 +293,7 @@ class TestMattermostBackend:
         assert isinstance(reply.to, MattermostRoom)
         assert reply.extras["root_id"] == "root-99"
         assert reply.parent is incoming
-        backend.driver.posts.get_post.assert_called_once_with("root-99")
+        backend.driver.posts.get_post.assert_called_once_with(post_id="root-99")
 
         private_reply = backend.build_reply(incoming, text="dm", private=True)
         assert private_reply.to is occupant
@@ -287,7 +304,7 @@ class TestMattermostBackend:
         assert backend.is_from_self(incoming) is False
 
     def test_rooms_and_channel_lookup_errors(self, backend):
-        backend.driver.channels.get_channels_for_user.return_value = [
+        backend.driver.channels.get_channels_for_team_for_user.return_value = [
             {"id": "c1", "team_id": "team-1", "type": "O"},
             {"id": "c2", "team_id": "team-1", "type": "D"},
         ]
@@ -309,17 +326,25 @@ class TestMattermostBackend:
         fake_driver.teams.get_team_by_name.return_value = {"id": "team-1"}
         fake_driver.users.get_user.return_value = {"id": "bot-1"}
         fake_driver.client.token = "secret-token"
-        fake_loop = MagicMock()
-        fake_loop.run_forever.side_effect = KeyboardInterrupt
-        fake_driver.init_websocket.return_value = fake_loop
+        fake_driver.init_websocket.side_effect = KeyboardInterrupt
         backend.disconnect_callback = MagicMock()
 
-        with patch("err_backend_mattermost.err_backend_mattermost.Driver", return_value=fake_driver):
+        with patch("err_backend_mattermost.err_backend_mattermost.TypedDriver", return_value=fake_driver) as mock_cls:
             assert backend.serve_once() is True
 
+        opts = mock_cls.call_args.kwargs["options"]
+        assert opts["keepalive"] is True
         fake_driver.login.assert_called_once()
+        fake_driver.teams.get_team_by_name.assert_called_once_with(team_name="test-team")
         fake_driver.init_websocket.assert_called_once_with(event_handler=backend.mattermost_event_handler)
         backend.disconnect_callback.assert_called_once()
+
+    def test_shutdown_disconnects_and_closes_driver(self, backend):
+        with patch.object(ErrBot, "shutdown"):
+            backend.shutdown()
+        backend.driver.disconnect.assert_called_once()
+        backend.driver.logout.assert_called_once()
+        backend.driver.close.assert_called_once()
 
 
 class TestMattermostModels:
@@ -369,10 +394,71 @@ class TestMattermostModels:
         assert room.purpose == "Purpose text"
 
         room.topic = "New topic"
+        backend.driver.channels.update_channel.assert_called_with(channel_id="chan-1", id="chan-1", header="New topic")
+
+        room.purpose = "New purpose"
         backend.driver.channels.update_channel.assert_called_with(
-            channel_id="chan-1", options={"header": "New topic", "id": "chan-1"}
+            channel_id="chan-1", id="chan-1", purpose="New purpose"
         )
 
-        backend.driver.channels.remove_channel_member.side_effect = NotEnoughPermissions("denied")
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        backend.driver.channels.get_channel_stats.return_value = {"member_count": 205}
+        backend.driver.channels.get_channel_members.side_effect = [
+            [{"user_id": "u1"}],
+            [{"user_id": "u2"}],
+        ]
+        occupants = room.occupants
+        assert len(occupants) == 2
+        assert backend.driver.channels.get_channel_members.call_args_list[0].kwargs == {
+            "channel_id": "chan-1",
+            "page": 0,
+            "per_page": 200,
+        }
+        assert backend.driver.channels.get_channel_members.call_args_list[1].kwargs == {
+            "channel_id": "chan-1",
+            "page": 1,
+            "per_page": 200,
+        }
+
+        backend.driver.channels.get_channels_for_team_for_user.return_value = [{"id": "chan-1", "name": "general"}]
+        backend.driver.channels.get_public_channels_for_team.side_effect = [
+            [{"id": "chan-2", "name": "random"}],
+            [],
+        ]
+        assert room.exists is True
+        assert room.joined is True
+
+        room.create(private=True)
+        backend.driver.channels.create_channel.assert_called_with(
+            team_id="team-1", name="general", display_name="general", type="P"
+        )
+
+        backend.driver.channels.get_public_channels_for_team.side_effect = [[]]
+        room.join()
+        backend.driver.channels.add_channel_member.assert_called_with(channel_id="chan-1", user_id="bot-1")
+
+        backend.driver.teams.get_team_stats.return_value = {"total_member_count": 205}
+        backend.driver.users.get_users.side_effect = [
+            [{"username": "bob", "id": "u-bob"}],
+            [],
+        ]
+        room.invite("bob")
+        assert backend.driver.users.get_users.call_args_list[0].kwargs == {
+            "page": 0,
+            "per_page": 200,
+            "in_team": "team-1",
+            "not_in_channel": "chan-1",
+        }
+        assert backend.driver.users.get_users.call_args_list[1].kwargs == {
+            "page": 1,
+            "per_page": 200,
+            "in_team": "team-1",
+            "not_in_channel": "chan-1",
+        }
+        backend.driver.channels.add_channel_member.assert_called_with(channel_id="chan-1", user_id="u-bob")
+
+        backend.driver.channels.remove_user_from_channel.side_effect = NotEnoughPermissions(
+            "denied", "err-id", "req-id", False
+        )
         with pytest.raises(RoomError):
             room.leave()
