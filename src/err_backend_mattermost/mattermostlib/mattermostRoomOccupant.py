@@ -34,3 +34,6 @@ class MattermostRoomOccupant(RoomOccupant, MattermostPerson):
             log.warning("Tried to compare a MattermostRoomOccupant with a %s", type(other))
             return False
         return other.room == self.room and other.userid == self.userid
+
+    def __hash__(self):
+        return hash((self.userid, self.room))

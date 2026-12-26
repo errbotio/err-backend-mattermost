@@ -27,11 +27,15 @@ from mattermostdriver.exceptions import (
 )
 
 try:
-    from err_backend_mattermost.mattermostlib.mattermostPerson import MattermostPerson
+    from err_backend_mattermost.mattermostlib.mattermostPerson import (
+        MattermostPerson,
+        get_active_backend,
+        set_active_backend,
+    )
     from err_backend_mattermost.mattermostlib.mattermostRoom import MattermostRoom
     from err_backend_mattermost.mattermostlib.mattermostRoomOccupant import MattermostRoomOccupant
 except ImportError:
-    from mattermostlib.mattermostPerson import MattermostPerson
+    from mattermostlib.mattermostPerson import MattermostPerson, get_active_backend, set_active_backend
     from mattermostlib.mattermostRoom import MattermostRoom
     from mattermostlib.mattermostRoomOccupant import MattermostRoomOccupant
 
@@ -79,6 +83,7 @@ class MattermostBackend(ErrBot):
             "user_removed": [self._room_left_event_handler],
         }
         self._get_direct_channel_cached = lru_cache(maxsize=1024)(self._create_direct_channel)
+        set_active_backend(self)
 
     def set_message_size_limit(self, limit=16377, hard_limit=16383):
         """
@@ -539,6 +544,8 @@ class MattermostBackend(ErrBot):
 
     def shutdown(self):
         self.driver.logout()
+        if get_active_backend() is self:
+            set_active_backend(None)
         super().shutdown()
 
     def query_room(self, room):

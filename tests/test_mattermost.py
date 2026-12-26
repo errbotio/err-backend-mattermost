@@ -28,7 +28,7 @@ from errbot.utils import entry_point_plugins, find_roots
 from mattermostdriver.exceptions import InvalidOrMissingParameters, NotEnoughPermissions, ResourceNotFound
 
 from err_backend_mattermost import MattermostBackend
-from err_backend_mattermost.mattermostlib.mattermostPerson import MattermostPerson
+from err_backend_mattermost.mattermostlib.mattermostPerson import MattermostPerson, set_active_backend
 from err_backend_mattermost.mattermostlib.mattermostRoom import MattermostRoom
 from err_backend_mattermost.mattermostlib.mattermostRoomOccupant import MattermostRoomOccupant
 
@@ -521,6 +521,17 @@ class TestIdentifierCompliance:
         uncreated_c = MattermostRoom(name="other-room", teamid="team-1", bot=backend)
         assert uncreated_a == uncreated_b
         assert uncreated_a != uncreated_c
+        assert hash(uncreated_a) == hash(uncreated_b)
+
+        # All identifier types are hashable and consistent with equality
+        assert hash(person) == hash(
+            MattermostPerson(backend.driver, userid="user-1", channelid="dm-2", teamid="team-1")
+        )
+        assert hash(room1) == hash(MattermostRoom(name="town-square", teamid="team-1", bot=backend))
+        assert hash(occ_r1_u1) == hash(
+            MattermostRoomOccupant(backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend)
+        )
+        assert len({person, room1, occ_r1_u1}) == 3
 
     @pytest.mark.parametrize("protocol", [2, pickle.HIGHEST_PROTOCOL])
     def test_pickle_round_trip_all_identifiers(self, backend, protocol):
@@ -540,22 +551,44 @@ class TestIdentifierCompliance:
             assert unpickled == ident
             assert ident == unpickled
             assert not (ident != unpickled)
+            assert hash(unpickled) == hash(ident)
             assert str(unpickled) == str(ident)
 
-        # Unpickled objects with no driver/bot should degrade safely
+        # Unpickling with an active backend re-attaches live driver/bot references
         uncached_person = MattermostPerson(backend.driver, userid="user-2", channelid="dm-2", teamid="team-1")
         restored_person = pickle.loads(pickle.dumps(uncached_person, protocol=protocol))
         assert restored_person == uncached_person
-        assert restored_person.username == "<user-2>"
-        assert restored_person.email == ""
-        assert restored_person.fullname == ""
-        assert restored_person.domain == ""
+        assert restored_person._driver is backend.driver
+        assert restored_person.username == "bob"
 
         restored_room = pickle.loads(pickle.dumps(room, protocol=protocol))
-        assert restored_room._bot is None
-        assert restored_room.driver is None
-        with pytest.raises(RoomError):
-            _ = restored_room.private
+        assert restored_room._bot is backend
+        assert restored_room.driver is backend.driver
+        assert restored_room.private is False
+
+        # Standalone unpickling (no active backend) degrades safely without crashing
+        raw_person = pickle.dumps(uncached_person, protocol=protocol)
+        raw_room = pickle.dumps(room, protocol=protocol)
+        set_active_backend(None)
+        try:
+            detached_person = pickle.loads(raw_person)
+            assert detached_person == uncached_person
+            assert detached_person._driver is None
+            assert detached_person.username == "bob"
+            assert detached_person.email == ""
+            assert detached_person.fullname == ""
+            assert detached_person.domain == ""
+
+            detached_room = pickle.loads(raw_room)
+            assert detached_room._bot is None
+            assert detached_room.driver is None
+            assert detached_room.exists is False
+            assert detached_room.joined is False
+            assert detached_room.occupants == []
+            with pytest.raises(RoomError):
+                _ = detached_room.private
+        finally:
+            set_active_backend(backend)
 
     def test_shelf_storage_plugin_round_trip(self, backend, bot_config):
         self._configure_lookup_mocks(backend)

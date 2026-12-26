@@ -12,6 +12,7 @@ from mattermostdriver.exceptions import (
     ResourceNotFound,
 )
 
+from .mattermostPerson import get_active_backend
 from .mattermostRoomOccupant import MattermostRoomOccupant
 
 log = logging.getLogger("errbot.backends.mattermost.room")
@@ -53,6 +54,9 @@ class MattermostRoom(Room):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        backend = get_active_backend()
+        self._bot = backend
+        self.driver = backend.driver if backend is not None else None
 
     @property
     def teamid(self):
@@ -91,6 +95,8 @@ class MattermostRoom(Room):
 
     @property
     def exists(self):
+        if self.driver is None or self._bot is None:
+            return False
         channels = []
         channels.extend(self.driver.channels.get_channels_for_user(user_id="me", team_id=self.teamid))
         public_channels = self._bot.get_public_channels()
@@ -101,6 +107,8 @@ class MattermostRoom(Room):
 
     @property
     def joined(self):
+        if self.driver is None:
+            return False
         channels = self.driver.channels.get_channels_for_user(user_id="me", team_id=self.teamid)
         return len([c for c in channels if c["name"] == self.name]) > 0
 
@@ -128,6 +136,8 @@ class MattermostRoom(Room):
 
     @property
     def occupants(self):
+        if self.driver is None:
+            return []
         member_count = self.driver.channels.get_channel_statistics(channel_id=self.id)["member_count"]
         members = []
         user_page_limit = 200
@@ -235,3 +245,6 @@ class MattermostRoom(Room):
         if self._id is not None and other._id is not None:
             return self._id == other._id
         return self._name == other._name and self._teamid == other._teamid
+
+    def __hash__(self):
+        return hash((self._name, self._teamid))
