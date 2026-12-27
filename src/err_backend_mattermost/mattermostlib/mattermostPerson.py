@@ -1,8 +1,22 @@
 import logging
+import weakref
 
-from errbot.backends.base import Person
+from errbot.backends.base import Person, RoomOccupant
 
 log = logging.getLogger("errbot.backends.mattermost.person")
+
+_active_backend_ref: weakref.ReferenceType | None = None
+
+
+def set_active_backend(backend) -> None:
+    """Register the active MattermostBackend weakly so unpickled identifiers can re-attach."""
+    global _active_backend_ref
+    _active_backend_ref = weakref.ref(backend) if backend is not None else None
+
+
+def get_active_backend():
+    """Return the active MattermostBackend instance if still alive, else None."""
+    return _active_backend_ref() if _active_backend_ref is not None else None
 
 
 class MattermostPerson(Person):
@@ -10,16 +24,31 @@ class MattermostPerson(Person):
     A Person in Mattermost
     """
 
-    def __init__(self, driver, userid=None, channelid=None, teamid=None):
+    def __init__(self, driver, userid=None, channelid=None, teamid=None, username=None):
         self._userid = userid
         self._channelid = channelid
         self._teamid = teamid
         self._driver = driver
 
         # caching attributes in order to prevent excessive http requests
-        self._username = None  # initialized if self.username called at least once
+        self._username = username.lstrip("@") or None if username else None
         self._fullname = None  # initialized if self.fullname called at least once
         self._email = None  # initialized if self.email called at least once
+
+    def __getstate__(self):
+        if self._username is None and self._driver is not None:
+            try:
+                self._username = self.get_username()
+            except Exception:
+                log.debug("Unable to resolve username before pickling %s", self._userid, exc_info=True)
+        state = self.__dict__.copy()
+        state["_driver"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        backend = get_active_backend()
+        self._driver = backend.driver if backend is not None else None
 
     @property
     def userid(self) -> str:
@@ -32,6 +61,8 @@ class MattermostPerson(Person):
         return self._username
 
     def get_username(self) -> str:
+        if self._driver is None:
+            return "<{}>".format(self._userid)
         user = self._driver.users.get_user(user_id=self.userid)
         if "username" not in user:
             log.error("Can't find username for user with ID {}".format(self._userid))
@@ -45,6 +76,8 @@ class MattermostPerson(Person):
         return self._email
 
     def get_email(self) -> str:
+        if self._driver is None:
+            return ""
         user = self._driver.users.get_user(user_id=self.userid)
         return user.get("email", "")
 
@@ -66,6 +99,8 @@ class MattermostPerson(Person):
 
     @property
     def domain(self) -> str:
+        if self._driver is None:
+            return ""
         return self._driver.client.url
 
     @property
@@ -75,6 +110,8 @@ class MattermostPerson(Person):
         return self._fullname
 
     def get_fullname(self):
+        if self._driver is None:
+            return ""
         user = self._driver.users.get_user(user_id=self.userid)
 
         fullname = user.get("first_name", "")
@@ -103,7 +140,10 @@ class MattermostPerson(Person):
         return self.__unicode__()
 
     def __eq__(self, other):
-        if not isinstance(other, MattermostPerson):
+        if not isinstance(other, MattermostPerson) or isinstance(other, RoomOccupant):
             log.warning("Tried to compare a MattermostPerson with a %s", type(other))
             return False
         return other.userid == self.userid
+
+    def __hash__(self):
+        return hash(self._userid)

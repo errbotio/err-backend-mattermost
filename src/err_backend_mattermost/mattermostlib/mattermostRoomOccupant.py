@@ -12,9 +12,8 @@ class MattermostRoomOccupant(RoomOccupant, MattermostPerson):
     A Person inside a Team (Room)
     """
 
-    def __init__(self, client, teamid, userid, channelid, bot):
-        super().__init__(client, userid, channelid)
-        self._teamid = teamid
+    def __init__(self, client, teamid, userid, channelid, bot, username=None):
+        super().__init__(client, userid, channelid, teamid=teamid, username=username)
         # Importing inside __init__ to prevent a circular import, which is ugly
         from .mattermostRoom import MattermostRoom
 
@@ -31,7 +30,10 @@ class MattermostRoomOccupant(RoomOccupant, MattermostPerson):
         return self.__unicode__()
 
     def __eq__(self, other):
-        if not isinstance(other, RoomOccupant):
-            log.warning(f"tried to compare a MattermostRoomOccupant with a MattermostPerson {self} vs {other}")
+        if not isinstance(other, MattermostRoomOccupant):
+            log.warning("Tried to compare a MattermostRoomOccupant with a %s", type(other))
             return False
-        return other.room.id == self.room.id and other.userid == self.userid
+        return other.room == self.room and other.userid == self.userid
+
+    def __hash__(self):
+        return hash((self.userid, self.room))
