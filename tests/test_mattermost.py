@@ -569,9 +569,7 @@ class TestIdentifierCompliance:
         with pytest.raises(RoomDoesNotExistError):
             backend.channelid_to_channelname("bad-id")
 
-        backend.driver.channels.get_channel_by_name.side_effect = ResourceNotFound(
-            "missing", "err-id", "req-id", False
-        )
+        backend.driver.channels.get_channel_by_name.side_effect = ResourceNotFound("missing", "err-id", "req-id", False)
         with pytest.raises(RoomDoesNotExistError):
             backend.channelname_to_channelid("bad-name")
 
