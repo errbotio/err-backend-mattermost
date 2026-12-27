@@ -5,6 +5,22 @@ User Guide
 
 .. contents:: :local:
 
+Identifiers
+------------------------------------------------------------------------
+
+``build_identifier()`` supports the following identifier formats for ``MattermostPerson``,
+``MattermostRoom``, and ``MattermostRoomOccupant``:
+
+::
+
+        @username                -> Person
+        userid                   -> Person (raw Mattermost user ID)
+        ~channelname             -> Room
+        ~channelname/username    -> RoomOccupant (also accepts ~channelname/@username)
+
+``query_room()`` accepts ``~channelname``, a plain channel name, or a raw channel ID.
+
+
 Cards/Attachments
 ------------------------------------------------------------------------
 
