@@ -9,9 +9,10 @@ To configure mattermost as errbot's backend, you must edit `config.py`, which is
 .. code-block:: python
 
     BACKEND = 'Mattermost'
-    BOT_EXTRA_BACKEND_DIR = '/path/to/backends'
+    # Only needed if not installed via pip:
+    # BOT_EXTRA_BACKEND_DIR = '/path/to/err-backend-mattermost/src'
 
-    BOT_ADMINS = ('@yourname') # Names need the @ in front!
+    BOT_ADMINS = ('@yourname',)  # Names need the @ in front!
 
     BOT_IDENTITY = {
         # Required
@@ -27,6 +28,7 @@ To configure mattermost as errbot's backend, you must edit `config.py`, which is
         "scheme": "https",                  # Default = https
         "port": 8065,                       # Default = 8065
         "timeout": 30,                      # Default = 30. If the web server disconnects idle connections later/earlier change this value
+        "keepalive": True,                  # Default = True. Automatically reconnect websocket on disconnect
         "cards_hook": "incomingWebhookId"   # Needed for cards/attachments
     }
 

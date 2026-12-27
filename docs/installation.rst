@@ -27,7 +27,7 @@ These instructions assume you have a mattermost instance up and running with a b
     2. Install errbot and mattermost backend.
     ::
 
-        pip install errbot mattermost
+        pip install errbot err-backend-mattermost
 
     3. Initialise errbot and configure mattermost.
     ::
