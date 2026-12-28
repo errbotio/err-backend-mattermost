@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   - Replace deprecated `@asyncio.coroutine` with `async def` for Python 3.10+ compatibility (#61).
 
 ### Fixed
+  - Fix long message and code-block splitting (e.g., `!log tail 200`) to strictly enforce `size_limit` and track CommonMark fences (#8, #67).
   - Fix identifier round-tripping, equality/hashing, and `pickle`/`ShelfStoragePlugin` compliance (#14, #64).
 
 ##  [3.0.0] 2021-10-20
