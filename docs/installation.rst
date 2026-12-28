@@ -9,9 +9,8 @@ Requirements
 ------------------------------------------------------------------------
 
  - Mattermost with APIv4
- - Python >= 3.7
- - websockets 3.2
- - `mattermostdriver <https://github.com/Vaelor/python-mattermost-driver>`_ > 4.0
+ - Python >= 3.12
+ - `mattermostautodriver <https://github.com/embl-bio-it/python-mattermost-autodriver>`_ >= 11.11.1
 
 
 Python Virtual Environment
@@ -28,7 +27,7 @@ These instructions assume you have a mattermost instance up and running with a b
     2. Install errbot and mattermost backend.
     ::
 
-        pip install errbot mattermost
+        pip install errbot err-backend-mattermost
 
     3. Initialise errbot and configure mattermost.
     ::
