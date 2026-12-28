@@ -186,7 +186,102 @@ class TestMattermostBackend:
         parts = backend.prepare_message_body(body, 25)
         assert len(parts) >= 2
         for part in parts:
+            assert len(part) <= 25
             assert part.count("```") % 2 == 0
+
+    def test_default_message_size_limit(self, backend):
+        assert backend.message_size_limit == 16383
+
+    @pytest.mark.parametrize("line_count", [200, 400])
+    def test_send_message_log_tail_multi_part(self, backend, line_count):
+        log_lines = [
+            f"2026-12-27 20:{(i // 60) % 60:02d}:{i % 60:02d},123 INFO errbot.backends.mattermost "
+            f"[line {i:04d}] payload={{'msg': '```inline```'}} " + ("x" * (100 + (i % 60)))
+            for i in range(line_count)
+        ]
+        msg = Message("```\n" + "\n".join(log_lines) + "\n```")
+        msg.frm = backend.bot_identifier
+        msg.to = MattermostPerson(backend.driver, userid="user-1", channelid="dm-1", teamid="team-1")
+        backend.driver.users.get_user.return_value = {"username": "alice"}
+
+        backend.send_message(msg)
+
+        calls = backend.driver.posts.create_post.call_args_list
+        assert len(calls) >= (3 if line_count == 200 else 6)
+
+        reconstructed_lines = []
+        for call in calls:
+            part = call.kwargs["message"]
+            assert len(part) <= 16383
+            part_lines = part.splitlines()
+            assert part_lines[0] == "```"
+            assert part_lines[-1] == "```"
+            assert len(part_lines) > 2
+            reconstructed_lines.extend(part_lines[1:-1])
+
+        assert reconstructed_lines == log_lines
+
+    def test_prepare_message_body_code_block_after_prose_and_language_tag(self, backend):
+        code_lines = [f"line_{i:02d} = {i}" for i in range(15)]
+        body = "Summary header:\n```python\n" + "\n".join(code_lines) + "\n```\nFooter text"
+        parts = backend.prepare_message_body(body, 60)
+
+        assert len(parts) >= 3
+        assert parts[0].startswith("Summary header:\n")
+        assert parts[-1].endswith("Footer text")
+        for part in parts:
+            assert len(part) <= 60
+        # Continuation chunks inside the code block reopen with the python tag
+        assert any(part.startswith("```python\n") for part in parts[1:])
+        # All code lines survive intact
+        joined = "\n".join(parts)
+        for line in code_lines:
+            assert line in joined
+
+    def test_prepare_message_body_edge_cases(self, backend):
+        assert backend.prepare_message_body("", 100) == [""]
+        with pytest.raises(ValueError):
+            backend.prepare_message_body("hello", 0)
+
+        # Inline triple backticks inside prose do not open a fenced block
+        inline = "Use ```foo``` here and " + ("word " * 10)
+        inline_parts = backend.prepare_message_body(inline, 30)
+        assert all(len(p) <= 30 for p in inline_parts)
+        assert "".join(inline_parts) == inline
+
+        # Single oversized line inside a code block containing ``` splits safely
+        long_code = "```\n" + "prefix ```mid``` " + ("z" * 40) + "\n```"
+        long_parts = backend.prepare_message_body(long_code, 20)
+        assert len(long_parts) >= 4
+        for part in long_parts:
+            assert len(part) <= 20
+            lines = part.splitlines()
+            assert lines[0] == "```"
+            assert lines[-1] == "```"
+            assert all(line.strip() != "```" for line in lines[1:-1])
+
+        # Split landing right before closing fence does not emit an empty code block
+        exact_body = "```\n" + ("a" * 11) + "\n```"
+        exact_parts = backend.prepare_message_body(exact_body, 20)
+        assert all(len(p) <= 20 for p in exact_parts)
+        assert all(p.strip() != "```\n```" for p in exact_parts)
+
+        # Tilde fences and 4-backtick fences containing 3-backtick lines
+        four_bt = "````\nline1\n```\nline2\n````"
+        four_parts = backend.prepare_message_body(four_bt, 20)
+        assert all(len(p) <= 20 for p in four_parts)
+        assert all(p.startswith("````\n") and p.rstrip("\n").endswith("````") for p in four_parts)
+
+        tilde = "~~~\n" + "\n".join(f"item {i}" for i in range(10)) + "\n~~~"
+        tilde_parts = backend.prepare_message_body(tilde, 25)
+        assert len(tilde_parts) >= 2
+        assert all(len(p) <= 25 for p in tilde_parts)
+        assert all(p.startswith("~~~\n") and p.rstrip("\n").endswith("~~~") for p in tilde_parts)
+
+        # Pathologically small limit falls back cleanly without raising or exceeding limit
+        tiny_parts = backend.prepare_message_body("```\nabcdef\n```", 5)
+        assert all(len(p) <= 5 for p in tiny_parts)
+        assert "".join(tiny_parts) == "```\nabcdef\n```"
 
     def test_send_message_direct_and_threaded(self, backend):
         parent = Message("hi", extras={"root_id": "root-1"})
