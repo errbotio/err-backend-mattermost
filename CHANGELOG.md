@@ -6,8 +6,14 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+  - Add Read the Docs and Sphinx configuration (#58, #59).
+  - Add Python 3.12–3.14 support, GitHub Actions CI, pre-commit Ruff config, and test suite (#63).
+
 ### Changed
   - Migrate from `mattermostdriver` to `mattermostautodriver` and enable WebSocket keepalive reconnection (#57, #62, #65).
+  - Modernize packaging (`pyproject.toml`, `errbot.backends` entry point, and `err_backend_mattermost` package layout) (#63).
+  - Replace deprecated `@asyncio.coroutine` with `async def` for Python 3.10+ compatibility (#61).
 
 ### Fixed
   - Fix identifier round-tripping, equality/hashing, and `pickle`/`ShelfStoragePlugin` compliance (#14, #64).
