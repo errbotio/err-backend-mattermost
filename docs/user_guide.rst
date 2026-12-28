@@ -41,6 +41,39 @@ Plugins can send files to a Mattermost room, room occupant, or user via Errbot's
 Files are uploaded through ``POST /api/v4/files`` and attached to a post in the
 target channel.
 
+.. code-block:: python
+
+    import io
+    from errbot import BotPlugin, botcmd
+
+
+    class ReportPlugin(BotPlugin):
+        @botcmd
+        def send_report(self, msg, args):
+            """Upload an in-memory CSV file back to the caller or channel."""
+            data = io.BytesIO(b"col1,col2\n1,2\n")
+            self.send_stream_request(
+                msg.frm,
+                data,
+                name="report.csv",
+                stream_type="text/csv",
+            )
+
+            # Or send a file from disk to a specific channel:
+            room = self.build_identifier("~town-square")
+            self.send_stream_request(
+                room,
+                open("/path/to/report.pdf", "rb"),
+                name="report.pdf",
+                stream_type="application/pdf",
+            )
+
+.. note::
+
+   When ``BOT_ASYNC = True``, uploads run in the background thread pool—avoid
+   wrapping ``fsource`` in a ``with open(...)`` block that closes the file before
+   the upload completes.
+
 Incoming message attachments are exposed as Mattermost file IDs in
 ``msg.extras["attachments"]``.
 
