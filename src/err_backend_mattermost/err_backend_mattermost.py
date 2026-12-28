@@ -59,69 +59,81 @@ COLORS = {
     "yellow": "#FFA500",
 }
 
-_OPEN_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
-def _match_open_fence(line: str):
-    """Match a CommonMark opening code fence line.
+def _closing_fence_re(marker: str) -> re.Pattern[str]:
+    return re.compile(rf"[ ]{{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*")
 
-    Returns ``(fence_char, fence_len, reopen_line)`` or ``None``.
+
+def _parse_code_blocks(body: str):
+    """Split *body* into ``(marker, open_line, lines, close_line)`` segments.
+
+    Plain-text segments have ``marker = None``; fenced code blocks carry their
+    fence marker (e.g. ``"```"``) and closing fence line.
     """
-    stripped = line.rstrip("\r\n")
-    match = _OPEN_FENCE_RE.match(stripped)
-    if not match:
-        return None
-    marker, info = match.group(1), match.group(2)
-    fence_char = marker[0]
-    # CommonMark: info strings for backtick code blocks cannot contain backticks
-    # (avoids matching single-line inline code such as ```foo```).
-    if fence_char == "`" and "`" in info:
-        return None
-    reopen_line = f"{marker}{info.rstrip()}\n"
-    return fence_char, len(marker), reopen_line
+    segments = []
+    plain = []
+    fence = None  # (marker, open_line, code_lines, close_re)
 
-
-def _is_closing_fence(line: str, fence_char: str, fence_len: int) -> bool:
-    """Return True if *line* closes an open fence of *fence_char* with at least *fence_len* chars."""
-    stripped = line.rstrip("\r\n")
-    idx = 0
-    while idx < len(stripped) and idx < 3 and stripped[idx] == " ":
-        idx += 1
-    count = 0
-    while idx + count < len(stripped) and stripped[idx + count] == fence_char:
-        count += 1
-    if count < fence_len:
-        return False
-    return stripped[idx + count :].strip(" \t") == ""
-
-
-def _closing_fence_suffix(text: str, fence_marker: str) -> str:
-    """Return the closing fence suffix to append to *text*."""
-    if text.endswith("\n"):
-        return f"{fence_marker}\n"
-    return f"\n{fence_marker}\n"
-
-
-def _split_code_line(line: str, max_content: int, fence_char: str, fence_len: int) -> list[str]:
-    """Split an oversized line inside a fenced code block into chunks <= *max_content*
-    without creating a chunk that would be parsed as a closing fence.
-    """
-    chunks = []
-    pos = 0
-    length = len(line)
-    while pos < length:
-        end = min(pos + max_content, length)
-        chunk = line[pos:end]
-        if _is_closing_fence(chunk, fence_char, fence_len):
-            lead = 0
-            while lead < len(chunk) and lead < 3 and chunk[lead] == " ":
-                lead += 1
-            safe_len = max(1, min(max_content, lead + fence_len - 1))
-            chunk = line[pos : pos + safe_len]
-            pos += safe_len
+    for line in body.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if fence is None:
+            match = _FENCE_RE.match(stripped)
+            # CommonMark: backtick info strings cannot contain backticks (inline ```code```)
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                if plain:
+                    segments.append((None, "", plain, ""))
+                    plain = []
+                marker = match.group(1)
+                fence = (marker, line, [], _closing_fence_re(marker))
+            else:
+                plain.append(line)
         else:
-            pos = end
-        chunks.append(chunk)
+            marker, open_line, code_lines, close_re = fence
+            if close_re.fullmatch(stripped):
+                segments.append((marker, open_line, code_lines, line))
+                fence = None
+            else:
+                code_lines.append(line)
+
+    if plain:
+        segments.append((None, "", plain, ""))
+    if fence is not None:
+        marker, open_line, code_lines, _ = fence
+        last = code_lines[-1] if code_lines else open_line
+        close_line = f"{marker}\n" if last.endswith("\n") else f"\n{marker}\n"
+        segments.append((marker, open_line, code_lines, close_line))
+    return segments
+
+
+def _chunk_lines(lines, limit: int, close_re=None, fence_len: int = 0) -> list[str]:
+    """Pack *lines* into chunks of at most *limit* characters."""
+    chunks = []
+    current = ""
+    for line in lines:
+        if len(current) + len(line) <= limit:
+            current += line
+            continue
+        if current:
+            chunks.append(current)
+            current = ""
+        if len(line) <= limit:
+            current = line
+            continue
+        pos = 0
+        while pos < len(line):
+            piece = line[pos : pos + limit]
+            if close_re and close_re.fullmatch(piece.rstrip("\r\n")):
+                lead = min(len(piece) - len(piece.lstrip(" ")), 3)
+                piece = line[pos : pos + max(1, min(limit, lead + fence_len - 1))]
+            pos += len(piece)
+            if pos < len(line):
+                chunks.append(piece)
+            else:
+                current = piece
+    if current:
+        chunks.append(current)
     return chunks
 
 
@@ -714,157 +726,52 @@ class MattermostBackend(ErrBot):
         if not body:
             return [""]
 
-        lines = body.splitlines(keepends=True)
         parts = []
         current = ""
-        open_fence = None  # (fence_char, fence_len, reopen_line)
-        open_fence_raw_line = ""
-        pending_reopen = False
-        fence_has_content = False
 
-        def _reopen_prefix(fence):
-            fence_char, fence_len, reopen_line = fence
-            marker = fence_char * fence_len
-            # Leave room for at least 1 content character plus closing fence (`\n<marker>\n`)
-            if len(reopen_line) + len(marker) + 2 < size_limit:
-                return reopen_line
-            minimal = f"{marker}\n"
-            if len(minimal) + len(marker) + 2 < size_limit:
-                return minimal
-            return None
-
-        def _flush_open_fence():
-            nonlocal current, open_fence_raw_line, pending_reopen, fence_has_content
-            marker = open_fence[0] * open_fence[1]
-            if current and (fence_has_content or current != open_fence_raw_line):
-                parts.append(current + _closing_fence_suffix(current, marker))
-            current = ""
-            open_fence_raw_line = ""
-            pending_reopen = True
-            fence_has_content = False
-
-        for idx, line in enumerate(lines):
-            if open_fence is None:
-                matched_fence = _match_open_fence(line)
-                if matched_fence is not None:
-                    fence_char, fence_len, _ = matched_fence
-                    marker = fence_char * fence_len
-                    close_after_open = len(_closing_fence_suffix(line, marker))
-                    # Look ahead so we don't append an orphan opening fence at the
-                    # bottom of a nearly full chunk when the next line won't fit.
-                    next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
-                    if next_line and not _is_closing_fence(next_line, fence_char, fence_len):
-                        needed = len(line) + len(next_line) + len(_closing_fence_suffix(next_line, marker))
-                    else:
-                        needed = len(line) + len(next_line) + (0 if next_line else close_after_open)
-
-                    if current and len(current) + needed > size_limit:
-                        parts.append(current)
-                        current = ""
-
-                    if len(current) + len(line) + close_after_open <= size_limit:
-                        current += line
-                        open_fence = matched_fence
-                        open_fence_raw_line = line
-                        pending_reopen = False
-                        fence_has_content = False
-                        continue
-
-                    if current:
-                        parts.append(current)
-                        current = ""
-                    reopen_line = _reopen_prefix(matched_fence)
-                    if reopen_line is None:
-                        return list(split_string_after(body, size_limit))
-                    current = reopen_line
-                    open_fence = matched_fence
-                    open_fence_raw_line = reopen_line
-                    pending_reopen = False
-                    fence_has_content = False
-                    continue
-
-                if len(current) + len(line) <= size_limit:
-                    current += line
-                else:
-                    if current:
-                        parts.append(current)
-                        current = ""
-                    if len(line) <= size_limit:
-                        current = line
-                    else:
-                        chunks = list(split_string_after(line, size_limit))
-                        parts.extend(chunks[:-1])
-                        current = chunks[-1]
+        def _append(chunk):
+            nonlocal current
+            if len(current) + len(chunk) <= size_limit:
+                current += chunk
             else:
-                fence_char, fence_len, _ = open_fence
-                marker = fence_char * fence_len
+                if current:
+                    parts.append(current)
+                current = chunk
 
-                if _is_closing_fence(line, fence_char, fence_len):
-                    if pending_reopen:
-                        # Previous chunk was already flushed and closed; avoid emitting
-                        # an empty fence-only chunk.
-                        open_fence = None
-                        open_fence_raw_line = ""
-                        pending_reopen = False
-                        fence_has_content = False
-                    elif len(current) + len(line) <= size_limit:
-                        current += line
-                        open_fence = None
-                        open_fence_raw_line = ""
-                        fence_has_content = False
-                    else:
-                        if current:
-                            parts.append(current + _closing_fence_suffix(current, marker))
-                        current = ""
-                        open_fence = None
-                        open_fence_raw_line = ""
-                        pending_reopen = False
-                        fence_has_content = False
-                    continue
+        for marker, open_line, lines, close_line in _parse_code_blocks(body):
+            if marker is None:
+                for chunk in _chunk_lines(lines, size_limit):
+                    _append(chunk)
+                continue
 
-                reopen = _reopen_prefix(open_fence)
-                if reopen is None:
-                    return list(split_string_after(body, size_limit))
+            whole_block = open_line + "".join(lines) + close_line
+            if len(whole_block) <= size_limit:
+                _append(whole_block)
+                continue
+            if not lines:
+                for chunk in _chunk_lines([whole_block], size_limit):
+                    _append(chunk)
+                continue
 
-                close_len = len(_closing_fence_suffix(line, marker))
-                prefix = reopen if pending_reopen else ""
+            reopen = open_line.rstrip("\r\n") + "\n"
+            close_overhead = len(marker) + 2  # worst-case "\n<marker>\n"
+            if len(reopen) + close_overhead >= size_limit:
+                reopen = f"{marker}\n"
+            max_content = size_limit - len(reopen) - close_overhead
+            if max_content <= 0:
+                return list(split_string_after(body, size_limit))
 
-                if len(current) + len(prefix) + len(line) + close_len <= size_limit:
-                    if pending_reopen:
-                        current = reopen
-                        open_fence_raw_line = reopen
-                        pending_reopen = False
-                    current += line
-                    fence_has_content = True
+            code_chunks = _chunk_lines(lines, max_content, _closing_fence_re(marker), len(marker))
+            for i, content in enumerate(code_chunks):
+                is_last = i == len(code_chunks) - 1
+                if is_last and len(reopen) + len(content) + len(close_line) <= size_limit:
+                    suffix = close_line
                 else:
-                    if not pending_reopen:
-                        _flush_open_fence()
-
-                    if len(reopen) + len(line) + close_len <= size_limit:
-                        current = reopen + line
-                        open_fence_raw_line = reopen
-                        pending_reopen = False
-                        fence_has_content = True
-                    else:
-                        max_content = size_limit - len(reopen) - (len(marker) + 2)
-                        if max_content <= 0:
-                            return list(split_string_after(body, size_limit))
-                        chunks = _split_code_line(line, max_content, fence_char, fence_len)
-                        for chunk in chunks[:-1]:
-                            parts.append(reopen + chunk + _closing_fence_suffix(chunk, marker))
-                        last_chunk = chunks[-1]
-                        current = reopen + last_chunk
-                        open_fence_raw_line = reopen
-                        pending_reopen = False
-                        fence_has_content = True
+                    suffix = f"{marker}\n" if content.endswith("\n") else f"\n{marker}\n"
+                _append(reopen + content + suffix)
 
         if current:
-            if open_fence is not None:
-                marker = open_fence[0] * open_fence[1]
-                parts.append(current + _closing_fence_suffix(current, marker))
-            else:
-                parts.append(current)
-
+            parts.append(current)
         return parts or [""]
 
     def change_presence(self, status: str = ONLINE, message: str = ""):
