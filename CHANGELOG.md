@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 
 ### Added
+  - Add `send_stream_request()` support for uploading and posting files to rooms and users (#31, #69).
   - Add Read the Docs and Sphinx configuration (#58, #59).
   - Add Python 3.12–3.14 support, GitHub Actions CI, pre-commit Ruff config, and test suite (#63).
 
