@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   - Add Python 3.12–3.14 support, GitHub Actions CI, pre-commit Ruff config, and test suite (#63).
 
 ### Changed
+  - Send cards via Mattermost Posts API (`props.attachments`) instead of incoming webhooks; deprecate `cards_hook` (#45, #68).
   - Migrate from `mattermostdriver` to `mattermostautodriver` and enable WebSocket keepalive reconnection (#57, #62, #65).
   - Modernize packaging (`pyproject.toml`, `errbot.backends` entry point, and `err_backend_mattermost` package layout) (#63).
   - Replace deprecated `@asyncio.coroutine` with `async def` for Python 3.10+ compatibility (#61).
