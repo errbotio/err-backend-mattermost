@@ -1,16 +1,20 @@
 import asyncio
 import json
 import logging
+import os
 from functools import lru_cache
+from typing import BinaryIO
 
 from errbot.backends.base import (
     AWAY,
     ONLINE,
     Card,
+    Identifier,
     Message,
     Presence,
     RoomDoesNotExistError,
     RoomOccupant,
+    Stream,
     UserDoesNotExistError,
 )
 from errbot.core import ErrBot
@@ -533,6 +537,85 @@ class MattermostBackend(ErrBot):
             NoAccessTokenProvided,
         ):
             log.exception("An exception occurred while trying to send a card to %s.[%s]" % (to_humanreadable, card))
+
+    def _resolve_stream_channel(self, identifier: Identifier) -> str:
+        if isinstance(identifier, MattermostRoom):
+            if not identifier.id:
+                raise RoomDoesNotExistError(f"Cannot resolve channel ID for room {identifier}")
+            return identifier.id
+        if isinstance(identifier, MattermostRoomOccupant):
+            return identifier.channelid
+        if isinstance(identifier, MattermostPerson):
+            if identifier.channelid:
+                return identifier.channelid
+            return self.get_direct_channel(self.userid, identifier.userid)["id"]
+        raise ValueError(f"Unsupported stream recipient: {identifier!r}")
+
+    def _mattermost_upload(self, stream: Stream) -> None:
+        """Perform a file upload defined in an Errbot Stream."""
+        try:
+            stream.accept()
+            channel_id = self._resolve_stream_channel(stream.identifier)
+            filename = stream.name
+            if not filename:
+                raw_name = getattr(stream.raw, "name", None)
+                if isinstance(raw_name, (str, bytes, os.PathLike)):
+                    filename = os.path.basename(os.fsdecode(raw_name))
+            filename = filename or "file"
+
+            file_payload = (filename, stream, stream.stream_type) if stream.stream_type else (filename, stream)
+            resp = self.driver.files.upload_file(files=file_payload, channel_id=channel_id)
+            file_infos = resp.get("file_infos") if isinstance(resp, dict) else None
+            if not file_infos:
+                log.error("File upload response missing file_infos for %s: %s", filename, resp)
+                stream.error()
+                return
+
+            file_info = file_infos[0]
+            if "size" in file_info:
+                stream.ack_data(file_info["size"])
+
+            self.driver.posts.create_post(
+                channel_id=channel_id,
+                message="",
+                file_ids=[file_info["id"]],
+            )
+            stream.success()
+        except Exception:
+            log.exception("Upload of %s to %s failed.", stream.name, stream.identifier)
+            stream.error()
+
+    def send_stream_request(
+        self,
+        user: Identifier,
+        fsource: BinaryIO,
+        name: str = None,
+        size: int = None,
+        stream_type: str = None,
+    ) -> Stream:
+        """
+        Starts a file transfer to a user or room.
+
+        :param user: Identifier of the person or room to send the file to.
+        :param fsource: File-like binary object to upload.
+        :param name: Optional filename for the uploaded file.
+        :param size: Optional expected size in bytes (informational).
+        :param stream_type: Optional MIME type for the uploaded file.
+        :return: Stream object on which upload status can be monitored.
+        """
+        stream = Stream(user, fsource, name, size, stream_type)
+        log.debug(
+            "Requesting upload of %s to %s (size hint: %s, stream type: %s).",
+            name,
+            user,
+            size,
+            stream_type,
+        )
+        if getattr(self, "thread_pool", None) is not None:
+            self.thread_pool.apply_async(self._mattermost_upload, (stream,))
+        else:
+            self._mattermost_upload(stream)
+        return stream
 
     def prepare_message_body(self, body, size_limit):
         """

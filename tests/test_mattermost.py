@@ -1,5 +1,6 @@
 import asyncio
 import importlib.metadata
+import io
 import json
 import logging
 import pickle
@@ -12,6 +13,8 @@ from errbot.backend_plugin_manager import BackendPluginManager
 from errbot.backends.base import (
     AWAY,
     ONLINE,
+    STREAM_ERROR,
+    STREAM_SUCCESSFULLY_TRANSFERED,
     Card,
     Message,
     Person,
@@ -19,6 +22,7 @@ from errbot.backends.base import (
     RoomDoesNotExistError,
     RoomError,
     RoomOccupant,
+    Stream,
     UserDoesNotExistError,
 )
 from errbot.bootstrap import CORE_BACKENDS, bot_config_defaults
@@ -85,6 +89,7 @@ def backend(bot_config):
     mm.driver.users = create_autospec(real_driver.users, instance=True)
     mm.driver.teams = create_autospec(real_driver.teams, instance=True)
     mm.driver.channels = create_autospec(real_driver.channels, instance=True)
+    mm.driver.files = create_autospec(real_driver.files, instance=True)
     mm.driver.posts = create_autospec(real_driver.posts, instance=True)
     real_driver.close()
     mm.teamid = "team-1"
@@ -292,6 +297,94 @@ class TestMattermostBackend:
             mm = MattermostBackend(config)
         assert mm.cards_hook == "hook-legacy"
         assert any("cards_hook" in rec.message and "deprecated" in rec.message for rec in caplog.records)
+
+    def test_send_stream_request_to_room(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        backend.driver.files.upload_file.return_value = {"file_infos": [{"id": "file-1", "size": 11}]}
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+
+        stream = backend.send_stream_request(
+            room,
+            io.BytesIO(b"hello world"),
+            name="hello.txt",
+            size=11,
+            stream_type="text/plain",
+        )
+
+        assert isinstance(stream, Stream)
+        assert stream.status == STREAM_SUCCESSFULLY_TRANSFERED
+        assert stream.transfered == 11
+        backend.driver.files.upload_file.assert_called_once()
+        upload_kwargs = backend.driver.files.upload_file.call_args.kwargs
+        assert upload_kwargs["channel_id"] == "chan-1"
+        assert upload_kwargs["files"][0] == "hello.txt"
+        assert upload_kwargs["files"][1] is stream
+        assert upload_kwargs["files"][2] == "text/plain"
+        backend.driver.posts.create_post.assert_called_once_with(
+            channel_id="chan-1",
+            message="",
+            file_ids=["file-1"],
+        )
+
+    def test_send_stream_request_to_person_and_occupant(self, backend, tmp_path):
+        backend.driver.channels.create_direct_channel.return_value = {"id": "dm-7"}
+        backend.driver.files.upload_file.return_value = {"file_infos": [{"id": "file-2", "size": 4}]}
+        person = MattermostPerson(backend.driver, userid="user-2", teamid="team-1")
+
+        sample = tmp_path / "data.bin"
+        sample.write_bytes(b"1234")
+        with sample.open("rb") as fh:
+            stream = backend.send_stream_request(person, fh)
+
+        assert stream.status == STREAM_SUCCESSFULLY_TRANSFERED
+        upload_kwargs = backend.driver.files.upload_file.call_args.kwargs
+        assert upload_kwargs["channel_id"] == "dm-7"
+        assert upload_kwargs["files"][0] == "data.bin"
+        backend.driver.posts.create_post.assert_called_with(
+            channel_id="dm-7",
+            message="",
+            file_ids=["file-2"],
+        )
+
+        # RoomOccupant uploads to its channel
+        backend.driver.channels.get_channel.return_value = {"id": "chan-9", "name": "dev"}
+        backend.driver.files.upload_file.reset_mock()
+        backend.driver.posts.create_post.reset_mock()
+        backend.driver.files.upload_file.return_value = {"file_infos": [{"id": "file-3", "size": 3}]}
+        occupant = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-2", channelid="chan-9", bot=backend
+        )
+        stream2 = backend.send_stream_request(occupant, io.BytesIO(b"abc"))
+        assert stream2.status == STREAM_SUCCESSFULLY_TRANSFERED
+        assert backend.driver.files.upload_file.call_args.kwargs["channel_id"] == "chan-9"
+        assert backend.driver.files.upload_file.call_args.kwargs["files"][0] == "file"
+
+    def test_send_stream_request_uses_thread_pool_when_async(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        backend.driver.files.upload_file.return_value = {"file_infos": [{"id": "file-9", "size": 2}]}
+        backend.thread_pool = MagicMock()
+        backend.thread_pool.apply_async.side_effect = lambda fn, args: fn(*args)
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+
+        stream = backend.send_stream_request(room, io.BytesIO(b"ok"), name="ok.txt")
+
+        backend.thread_pool.apply_async.assert_called_once()
+        assert stream.status == STREAM_SUCCESSFULLY_TRANSFERED
+
+    def test_send_stream_request_error_handling(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+
+        # Missing file_infos marks stream as errored without creating a post
+        backend.driver.files.upload_file.return_value = {}
+        stream = backend.send_stream_request(room, io.BytesIO(b"x"), name="bad.txt")
+        assert stream.status == STREAM_ERROR
+        backend.driver.posts.create_post.assert_not_called()
+
+        # Exception during upload marks stream as errored
+        backend.driver.files.upload_file.side_effect = InvalidOrMissingParameters("bad", "err", "req", False)
+        stream2 = backend.send_stream_request(room, io.BytesIO(b"x"), name="bad2.txt")
+        assert stream2.status == STREAM_ERROR
 
     def test_event_handlers(self, backend):
         backend.callback_message = MagicMock()
