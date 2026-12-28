@@ -67,6 +67,11 @@ class MattermostBackend(ErrBot):
         self._scheme = identity.get("scheme", "https")
         self._port = identity.get("port", 8065)
         self.cards_hook = identity.get("cards_hook", None)
+        if self.cards_hook:
+            log.warning(
+                "BOT_IDENTITY['cards_hook'] is deprecated and no longer used; "
+                "cards are now sent directly via the Mattermost Posts API."
+            )
         self.url = identity.get("server").rstrip("/")
         self.insecure = identity.get("insecure", False)
         self.timeout = identity.get("timeout", DEFAULT_TIMEOUT)
@@ -458,6 +463,25 @@ class MattermostBackend(ErrBot):
                 "An exception occurred while trying to send the following message to %s: %s" % (to_name, message.body)
             )
 
+    @staticmethod
+    def _card_fallback_text(card: Card) -> str:
+        """Build plain-text fallback summary for Mattermost attachment notifications."""
+        if card.summary:
+            return card.summary
+        if card.title:
+            return card.title
+        if card.body:
+            return card.body
+        if card.fields:
+            parts = [f"{key}: {value}" if value is not None else str(key) for key, value in card.fields]
+            if parts:
+                return ", ".join(parts)
+        if card.link:
+            return card.link
+        if card.image:
+            return card.image
+        return ""
+
     def send_card(self, card: Card):
         if isinstance(card.to, RoomOccupant):
             card.to = card.to.room
@@ -475,7 +499,11 @@ class MattermostBackend(ErrBot):
             attachment["image_url"] = card.image
         if card.thumbnail:
             attachment["thumb_url"] = card.thumbnail
-        attachment["text"] = card.body
+        attachment["text"] = self.md.convert(card.body) if card.body else ""
+
+        fallback = self._card_fallback_text(card)
+        if fallback:
+            attachment["fallback"] = fallback
 
         if card.color:
             attachment["color"] = COLORS[card.color] if card.color in COLORS else card.color
@@ -483,18 +511,20 @@ class MattermostBackend(ErrBot):
         if card.fields:
             attachment["fields"] = [{"title": key, "value": value, "short": True} for key, value in card.fields]
 
-        data = {"attachments": [attachment]}
+        root_id = None
+        if card.parent is not None:
+            root_id = card.parent.extras.get("root_id")
 
-        if card.to:
-            if isinstance(card.to, MattermostRoom):
-                data["channel"] = card.to.name
+        props = {"attachments": [attachment]}
 
         try:
-            log.debug("Sending data:\n%s", data)
-            # We need to send a webhook - mattermost has no api endpoint for attachments/cards
-            # For this reason, we need to build our own url, since we need /hooks and not /api/v4
-            # Todo: Reminder to check if this is still the case
-            self.driver.client.call_webhook(self.cards_hook, options=data)
+            log.debug("Sending card to %s (%s):\n%s", to_humanreadable, to_channel_id, props)
+            self.driver.posts.create_post(
+                channel_id=to_channel_id,
+                message="",
+                root_id=root_id,
+                props=props,
+            )
         except (
             InvalidOrMissingParameters,
             NotEnoughPermissions,
