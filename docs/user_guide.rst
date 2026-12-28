@@ -24,13 +24,13 @@ Identifiers
 Cards/Attachments
 ------------------------------------------------------------------------
 
-Cards are called _attachments_ in Mattermost.
+Cards are sent as native Mattermost message attachments via the Mattermost Posts API
+(``POST /api/v4/posts`` with ``props.attachments``). No incoming webhook configuration
+is required, and cards work in channels, direct messages, and threaded replies.
 
-If you want to send attachments, you need to create an incoming Webhook in Mattermost
-and add the webhook id to your errbot `config.py` in `BOT_IDENTITY`.
+.. note::
 
-This is not an ideal solution, but AFAIK Mattermost does not support sending attachments
-over the api like slack does.
+   The legacy ``cards_hook`` option in ``BOT_IDENTITY`` is deprecated and no longer used.
 
 
 APIv3

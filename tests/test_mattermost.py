@@ -51,7 +51,6 @@ def _make_config(tmp_path):
             "port": 8065,
             "insecure": False,
             "timeout": 30,
-            "cards_hook": "hook-123",
         },
     )
     bot_config_defaults(config)
@@ -136,7 +135,7 @@ class TestMattermostBackend:
         assert backend.userid == "bot-1"
         assert backend.url == "mattermost.example.com"
         assert backend.team == "test-team"
-        assert backend.cards_hook == "hook-123"
+        assert backend.cards_hook is None
         assert hash(backend) == 0
 
     def test_username_to_userid(self, backend):
@@ -225,19 +224,74 @@ class TestMattermostBackend:
             summary="Summary",
             title="Title",
             link="https://example.com",
+            image="https://example.com/img.png",
+            thumbnail="https://example.com/thumb.png",
             color="green",
             fields=(("Key", "Val"),),
         )
 
         backend.send_card(card)
 
-        backend.driver.client.call_webhook.assert_called_once()
-        hook_id = backend.driver.client.call_webhook.call_args.args[0]
-        options = backend.driver.client.call_webhook.call_args.kwargs["options"]
-        assert hook_id == "hook-123"
-        assert options["channel"] == "general"
-        assert options["attachments"][0]["color"] == "#008000"
-        assert options["attachments"][0]["fields"] == [{"title": "Key", "value": "Val", "short": True}]
+        backend.driver.client.call_webhook.assert_not_called()
+        backend.driver.posts.create_post.assert_called_once()
+        kwargs = backend.driver.posts.create_post.call_args.kwargs
+        assert kwargs["channel_id"] == "chan-1"
+        assert kwargs["message"] == ""
+        assert kwargs["root_id"] is None
+        attachment = kwargs["props"]["attachments"][0]
+        assert attachment["pretext"] == "Summary"
+        assert attachment["title"] == "Title"
+        assert attachment["title_link"] == "https://example.com"
+        assert attachment["image_url"] == "https://example.com/img.png"
+        assert attachment["thumb_url"] == "https://example.com/thumb.png"
+        assert attachment["text"] == "Card body"
+        assert attachment["fallback"] == "Summary"
+        assert attachment["color"] == "#008000"
+        assert attachment["fields"] == [{"title": "Key", "value": "Val", "short": True}]
+
+    def test_send_card_direct_message_and_threaded(self, backend):
+        backend.driver.users.get_user.return_value = {"username": "alice"}
+        parent = Message("hi", extras={"root_id": "root-42"})
+        user = MattermostPerson(backend.driver, userid="user-1", channelid="dm-1", teamid="team-1")
+        card = Card(
+            body="DM card body",
+            to=user,
+            parent=parent,
+            title="DM Title",
+        )
+
+        backend.send_card(card)
+
+        backend.driver.posts.create_post.assert_called_once()
+        kwargs = backend.driver.posts.create_post.call_args.kwargs
+        assert kwargs["channel_id"] == "dm-1"
+        assert kwargs["root_id"] == "root-42"
+        attachment = kwargs["props"]["attachments"][0]
+        assert attachment["title"] == "DM Title"
+        assert attachment["text"] == "DM card body"
+        assert attachment["fallback"] == "DM Title"
+
+    def test_send_card_to_room_occupant_posts_to_room(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        occupant = MattermostRoomOccupant(
+            backend.driver, teamid="team-1", userid="user-1", channelid="chan-1", bot=backend
+        )
+        card = Card(body="Room reply card", to=occupant)
+
+        backend.send_card(card)
+
+        backend.driver.posts.create_post.assert_called_once()
+        kwargs = backend.driver.posts.create_post.call_args.kwargs
+        assert kwargs["channel_id"] == "chan-1"
+        assert kwargs["props"]["attachments"][0]["fallback"] == "Room reply card"
+
+    def test_cards_hook_config_logs_deprecation_warning(self, tmp_path, caplog):
+        config = _make_config(tmp_path)
+        config.BOT_IDENTITY["cards_hook"] = "hook-legacy"
+        with caplog.at_level(logging.WARNING, logger="errbot.backends.mattermost"):
+            mm = MattermostBackend(config)
+        assert mm.cards_hook == "hook-legacy"
+        assert any("cards_hook" in rec.message and "deprecated" in rec.message for rec in caplog.records)
 
     def test_event_handlers(self, backend):
         backend.callback_message = MagicMock()
