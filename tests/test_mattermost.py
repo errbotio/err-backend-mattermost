@@ -491,6 +491,77 @@ class TestMattermostBackend:
         fake_driver.init_websocket.assert_called_once_with(event_handler=backend.mattermost_event_handler)
         backend.disconnect_callback.assert_called_once()
 
+    @pytest.mark.parametrize("exc_cls", [ResourceNotFound, NotEnoughPermissions])
+    def test_serve_once_team_access_error_gives_clear_message(self, backend, exc_cls):
+        fake_driver = MagicMock()
+        fake_driver.teams.get_team_by_name.side_effect = exc_cls("forbidden", "err-id", "req-id", False)
+
+        with patch("err_backend_mattermost.err_backend_mattermost.TypedDriver", return_value=fake_driver):
+            with pytest.raises(RuntimeError, match="Could not access Mattermost team 'test-team'"):
+                backend.serve_once()
+
+    @pytest.mark.parametrize("team_value", [None, "", "   "])
+    def test_dm_only_mode_without_team(self, tmp_path, team_value):
+        config = _make_config(tmp_path)
+        if team_value is None:
+            config.BOT_IDENTITY.pop("team")
+        else:
+            config.BOT_IDENTITY["team"] = team_value
+
+        mm = MattermostBackend(config)
+        assert mm.team == ""
+
+        fake_driver = MagicMock()
+        fake_driver.users.get_user.return_value = {"id": "bot-1"}
+        fake_driver.client.token = "secret-token"
+        fake_driver.init_websocket.side_effect = KeyboardInterrupt
+        fake_driver.options = {"scheme": "https", "url": "mattermost.example.com", "port": 8065}
+        mm.disconnect_callback = MagicMock()
+
+        with patch("err_backend_mattermost.err_backend_mattermost.TypedDriver", return_value=fake_driver):
+            assert mm.serve_once() is True
+
+        fake_driver.teams.get_team_by_name.assert_not_called()
+        assert mm.teamid == ""
+        assert mm.rooms() == []
+        assert mm.channels() == []
+        assert mm.get_public_channels() == []
+        with pytest.raises(RoomDoesNotExistError, match="no team configured"):
+            mm.channelname_to_channelid("town-square")
+
+        # Direct messages work and use team-agnostic /_redirect/pl/<postid> URLs;
+        # channel events from teams are ignored.
+        mm.callback_message = MagicMock()
+        dm_event = {
+            "event": "posted",
+            "data": {
+                "team_id": "",
+                "channel_id": "dm-1",
+                "channel_type": "D",
+                "post": json.dumps({"id": "post-9", "user_id": "user-1", "message": "hi", "root_id": ""}),
+            },
+            "broadcast": {"channel_id": "dm-1"},
+        }
+        mm._message_event_handler(dm_event)
+        mm.callback_message.assert_called_once()
+        received = mm.callback_message.call_args.args[0]
+        assert received.extras["url"] == "https://mattermost.example.com:8065/_redirect/pl/post-9"
+
+        mm.callback_message.reset_mock()
+        team_event = {
+            "event": "posted",
+            "data": {
+                "team_id": "some-team-id",
+                "channel_id": "chan-1",
+                "channel_name": "town-square",
+                "channel_type": "O",
+                "post": json.dumps({"id": "post-10", "user_id": "user-1", "message": "hello", "root_id": ""}),
+            },
+            "broadcast": {"channel_id": "chan-1"},
+        }
+        mm._message_event_handler(team_event)
+        mm.callback_message.assert_not_called()
+
     def test_shutdown_disconnects_and_closes_driver(self, backend):
         with patch.object(ErrBot, "shutdown"):
             backend.shutdown()

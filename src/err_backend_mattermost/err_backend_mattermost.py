@@ -67,7 +67,7 @@ class MattermostBackend(ErrBot):
         self._password = identity.get("password", None)
         self._personal_access_token = identity.get("token", None)
         self._mfa_token = identity.get("mfa_token", None)
-        self.team = identity.get("team")
+        self.team = (identity.get("team") or "").strip()
         self._scheme = identity.get("scheme", "https")
         self._port = identity.get("port", 8065)
         self.cards_hook = identity.get("cards_hook", None)
@@ -218,6 +218,7 @@ class MattermostBackend(ErrBot):
         if root_id == "":
             root_id = post_id
 
+        team_path = self.team if self.team else "_redirect"
         msg = Message(
             text,
             extras={
@@ -228,7 +229,7 @@ class MattermostBackend(ErrBot):
                     scheme=self.driver.options["scheme"],
                     domain=self.driver.options["url"],
                     port=str(self.driver.options["port"]),
-                    teamname=self.team,
+                    teamname=team_path,
                     postid=post_id,
                 ),
             },
@@ -397,7 +398,23 @@ class MattermostBackend(ErrBot):
         )
         self.driver.login()
 
-        self.teamid = self.driver.teams.get_team_by_name(team_name=self.team)["id"]
+        if self.team:
+            try:
+                self.teamid = self.driver.teams.get_team_by_name(team_name=self.team)["id"]
+            except (ResourceNotFound, NotEnoughPermissions) as err:
+                msg = (
+                    f"Could not access Mattermost team '{self.team}'. "
+                    "Verify the team name exists and that the bot account is a member of the team, "
+                    "or omit 'team' from BOT_IDENTITY to run in direct-message-only mode."
+                )
+                log.error(msg)
+                raise RuntimeError(msg) from err
+        else:
+            self.teamid = ""
+            log.info(
+                "No team configured in BOT_IDENTITY; running in direct-message-only mode "
+                "(team channel operations are unavailable)."
+            )
         userid = self.driver.users.get_user(user_id="me")["id"]
 
         self.token = self.driver.client.token
@@ -697,6 +714,8 @@ class MattermostBackend(ErrBot):
         return response
 
     def get_public_channels(self):
+        if not self.teamid:
+            return []
         channels = []
         page = 0
         channel_page_limit = 200
@@ -714,6 +733,8 @@ class MattermostBackend(ErrBot):
         return channels
 
     def channels(self, joined_only=False):
+        if not self.teamid:
+            return []
         channels = []
         channels.extend(self.driver.channels.get_channels_for_team_for_user(user_id=self.userid, team_id=self.teamid))
         if not joined_only:
@@ -743,6 +764,8 @@ class MattermostBackend(ErrBot):
 
     def channelname_to_channelid(self, name):
         """Convert the channelname in the current team to the channel id"""
+        if not self.teamid:
+            raise RoomDoesNotExistError(f"Cannot resolve channel {name!r}: no team configured in BOT_IDENTITY.")
         try:
             channel = self.driver.channels.get_channel_by_name(team_id=self.teamid, channel_name=name)
         except ResourceNotFound:

@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 
 ### Added
+  - Make `BOT_IDENTITY["team"]` optional for DM-only bots and improve startup error messages when a configured team cannot be accessed (#54, #70).
   - Add `send_stream_request()` support for uploading and posting files to rooms and users (#31, #69).
   - Add Read the Docs and Sphinx configuration (#58, #59).
   - Add Python 3.12–3.14 support, GitHub Actions CI, pre-commit Ruff config, and test suite (#63).

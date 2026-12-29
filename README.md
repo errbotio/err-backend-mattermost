@@ -49,7 +49,6 @@ BOT_ADMINS = ("@yourname",)  # Names need the @ in front!
 
 BOT_IDENTITY = {
     # Required
-    "team": "nameoftheteam",
     "server": "mattermost.server.com",
     # For authentication, use either a personal access token / bot token:
     "token": "YourPersonalAccessToken",
@@ -57,6 +56,7 @@ BOT_IDENTITY = {
     # "login": "bot@example.com",
     # "password": "botpassword",
     # Optional
+    "team": "nameoftheteam",  # Required for team channels; omit or leave empty for DM-only mode
     "insecure": False,  # Set to True for self-signed certificates
     "scheme": "https",  # Default: "https"
     "port": 8065,  # Default: 8065
@@ -64,6 +64,8 @@ BOT_IDENTITY = {
     "keepalive": True,  # Default: True (automatically reconnect websocket)
 }
 ```
+
+> **DM-only bots:** Omit `"team"` (or set `"team": ""`) and keep `CHATROOM_PRESENCE = ()` if your bot only handles direct messages and does not belong to a Mattermost team. See the [Configuration documentation](https://err-backend-mattermost.readthedocs.io/en/latest/configuration.html) for details and trade-offs.
 
 ## Testing & Development
 
