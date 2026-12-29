@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from functools import lru_cache
 from typing import BinaryIO
 
@@ -58,6 +59,83 @@ COLORS = {
     "yellow": "#FFA500",
 }
 
+_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _closing_fence_re(marker: str) -> re.Pattern[str]:
+    return re.compile(rf"[ ]{{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*")
+
+
+def _parse_code_blocks(body: str):
+    """Split *body* into ``(marker, open_line, lines, close_line)`` segments.
+
+    Plain-text segments have ``marker = None``; fenced code blocks carry their
+    fence marker (e.g. ``"```"``) and closing fence line.
+    """
+    segments = []
+    plain = []
+    fence = None  # (marker, open_line, code_lines, close_re)
+
+    for line in body.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if fence is None:
+            match = _FENCE_RE.match(stripped)
+            # CommonMark: backtick info strings cannot contain backticks (inline ```code```)
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                if plain:
+                    segments.append((None, "", plain, ""))
+                    plain = []
+                marker = match.group(1)
+                fence = (marker, line, [], _closing_fence_re(marker))
+            else:
+                plain.append(line)
+        else:
+            marker, open_line, code_lines, close_re = fence
+            if close_re.fullmatch(stripped):
+                segments.append((marker, open_line, code_lines, line))
+                fence = None
+            else:
+                code_lines.append(line)
+
+    if plain:
+        segments.append((None, "", plain, ""))
+    if fence is not None:
+        marker, open_line, code_lines, _ = fence
+        last = code_lines[-1] if code_lines else open_line
+        close_line = f"{marker}\n" if last.endswith("\n") else f"\n{marker}\n"
+        segments.append((marker, open_line, code_lines, close_line))
+    return segments
+
+
+def _chunk_lines(lines, limit: int, close_re=None, fence_len: int = 0) -> list[str]:
+    """Pack *lines* into chunks of at most *limit* characters."""
+    chunks = []
+    current = ""
+    for line in lines:
+        if len(current) + len(line) <= limit:
+            current += line
+            continue
+        if current:
+            chunks.append(current)
+            current = ""
+        if len(line) <= limit:
+            current = line
+            continue
+        pos = 0
+        while pos < len(line):
+            piece = line[pos : pos + limit]
+            if close_re and close_re.fullmatch(piece.rstrip("\r\n")):
+                lead = min(len(piece) - len(piece.lstrip(" ")), 3)
+                piece = line[pos : pos + max(1, min(limit, lead + fence_len - 1))]
+            pos += len(piece)
+            if pos < len(line):
+                chunks.append(piece)
+            else:
+                current = piece
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 class MattermostBackend(ErrBot):
     def __init__(self, config):
@@ -95,10 +173,10 @@ class MattermostBackend(ErrBot):
         self._get_direct_channel_cached = lru_cache(maxsize=1024)(self._create_direct_channel)
         set_active_backend(self)
 
-    def set_message_size_limit(self, limit=16377, hard_limit=16383):
+    def set_message_size_limit(self, limit=16383, hard_limit=16383):
         """
-        Mattermost message limit is 16383 chars, need to leave some space for
-        backticks when messages are split
+        Mattermost message limit is 16383 chars. ``prepare_message_body``
+        accounts for code-block fence markers within ``size_limit``.
         """
         super().set_message_size_limit(limit, hard_limit)
 
@@ -637,33 +715,64 @@ class MattermostBackend(ErrBot):
     def prepare_message_body(self, body, size_limit):
         """
         Returns the parts of a message chunked and ready for sending.
-        This is a staticmethod for easier testing.
         Args:
                 body (str)
                 size_limit (int): chunk the body into sizes capped at this maximum
         Returns:
                 [str]
         """
-        fixed_format = body.startswith("```")  # hack to fix the formatting
-        parts = list(split_string_after(body, size_limit))
+        if size_limit <= 0:
+            raise ValueError("size_limit must be positive")
+        if not body:
+            return [""]
 
-        if len(parts) == 1:
-            # If we've got an open fixed block, close it out
-            if parts[0].count("```") % 2 != 0:
-                parts[0] += "\n```\n"
-        else:
-            for i, part in enumerate(parts):
-                starts_with_code = part.startswith("```")
+        parts = []
+        current = ""
 
-                # If we're continuing a fixed block from the last part
-                if fixed_format and not starts_with_code:
-                    parts[i] = "```\n" + part
+        def _append(chunk):
+            nonlocal current
+            if len(current) + len(chunk) <= size_limit:
+                current += chunk
+            else:
+                if current:
+                    parts.append(current)
+                current = chunk
 
-                # If we've got an open fixed block, close it out
-                if parts[i].count("```") % 2 != 0:
-                    parts[i] += "\n```\n"
+        for marker, open_line, lines, close_line in _parse_code_blocks(body):
+            if marker is None:
+                for chunk in _chunk_lines(lines, size_limit):
+                    _append(chunk)
+                continue
 
-        return parts
+            whole_block = open_line + "".join(lines) + close_line
+            if len(whole_block) <= size_limit:
+                _append(whole_block)
+                continue
+            if not lines:
+                for chunk in _chunk_lines([whole_block], size_limit):
+                    _append(chunk)
+                continue
+
+            reopen = open_line.rstrip("\r\n") + "\n"
+            close_overhead = len(marker) + 2  # worst-case "\n<marker>\n"
+            if len(reopen) + close_overhead >= size_limit:
+                reopen = f"{marker}\n"
+            max_content = size_limit - len(reopen) - close_overhead
+            if max_content <= 0:
+                return list(split_string_after(body, size_limit))
+
+            code_chunks = _chunk_lines(lines, max_content, _closing_fence_re(marker), len(marker))
+            for i, content in enumerate(code_chunks):
+                is_last = i == len(code_chunks) - 1
+                if is_last and len(reopen) + len(content) + len(close_line) <= size_limit:
+                    suffix = close_line
+                else:
+                    suffix = f"{marker}\n" if content.endswith("\n") else f"\n{marker}\n"
+                _append(reopen + content + suffix)
+
+        if current:
+            parts.append(current)
+        return parts or [""]
 
     def change_presence(self, status: str = ONLINE, message: str = ""):
         pass  # Mattermost does not have a request/websocket event to change the presence
