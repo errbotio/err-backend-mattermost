@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 
 ### Added
+  - Support experimental `in_reply_to` threaded file uploads in `send_stream_request()` and document usage in `docs/developer_guide.rst` (#71).
   - Make `BOT_IDENTITY["team"]` optional for DM-only bots and improve startup error messages when a configured team cannot be accessed (#54, #70).
   - Add `send_stream_request()` support for uploading and posting files to rooms and users (#31, #69).
   - Add Read the Docs and Sphinx configuration (#58, #59).
