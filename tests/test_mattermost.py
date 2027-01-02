@@ -481,6 +481,48 @@ class TestMattermostBackend:
         stream2 = backend.send_stream_request(room, io.BytesIO(b"x"), name="bad2.txt")
         assert stream2.status == STREAM_ERROR
 
+    def test_send_stream_request_with_in_reply_to(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        backend.driver.files.upload_file.return_value = {"file_infos": [{"id": "file-10", "size": 6}]}
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+
+        parent = Message("please upload", extras={"id": "post-2", "root_id": "post-1"})
+        stream = backend.send_stream_request(
+            room,
+            io.BytesIO(b"report"),
+            name="report.txt",
+            stream_type="text/plain",
+            in_reply_to=parent,
+        )
+
+        assert stream.status == STREAM_SUCCESSFULLY_TRANSFERED
+        backend.driver.posts.create_post.assert_called_once_with(
+            channel_id="chan-1",
+            message="",
+            file_ids=["file-10"],
+            root_id="post-1",
+        )
+
+    def test_send_stream_request_with_in_reply_to_without_root_id(self, backend):
+        backend.driver.channels.get_channel.return_value = {"id": "chan-1", "name": "general"}
+        backend.driver.files.upload_file.return_value = {"file_infos": [{"id": "file-11", "size": 5}]}
+        room = MattermostRoom(channelid="chan-1", teamid="team-1", bot=backend)
+
+        parent = Message("plain message")
+        stream = backend.send_stream_request(
+            room,
+            io.BytesIO(b"plain"),
+            name="plain.txt",
+            in_reply_to=parent,
+        )
+
+        assert stream.status == STREAM_SUCCESSFULLY_TRANSFERED
+        backend.driver.posts.create_post.assert_called_once_with(
+            channel_id="chan-1",
+            message="",
+            file_ids=["file-11"],
+        )
+
     def test_event_handlers(self, backend):
         backend.callback_message = MagicMock()
         backend.callback_mention = MagicMock()
