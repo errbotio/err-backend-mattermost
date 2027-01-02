@@ -4,7 +4,7 @@ import logging
 import os
 import re
 from functools import lru_cache
-from typing import BinaryIO
+from typing import BinaryIO, Optional
 
 from errbot.backends.base import (
     AWAY,
@@ -670,11 +670,20 @@ class MattermostBackend(ErrBot):
             if "size" in file_info:
                 stream.ack_data(file_info["size"])
 
-            self.driver.posts.create_post(
-                channel_id=channel_id,
-                message="",
-                file_ids=[file_info["id"]],
-            )
+            in_reply_to = getattr(stream, "in_reply_to", None) or getattr(stream, "_in_reply_to", None)
+            root_id = None
+            if in_reply_to is not None and getattr(in_reply_to, "extras", None):
+                root_id = in_reply_to.extras.get("root_id")
+
+            post_kwargs = {
+                "channel_id": channel_id,
+                "message": "",
+                "file_ids": [file_info["id"]],
+            }
+            if root_id:
+                post_kwargs["root_id"] = root_id
+
+            self.driver.posts.create_post(**post_kwargs)
             stream.success()
         except Exception:
             log.exception("Upload of %s to %s failed.", stream.name, stream.identifier)
@@ -687,6 +696,7 @@ class MattermostBackend(ErrBot):
         name: str = None,
         size: int = None,
         stream_type: str = None,
+        in_reply_to: Optional[Message] = None,
     ) -> Stream:
         """
         Starts a file transfer to a user or room.
@@ -696,9 +706,15 @@ class MattermostBackend(ErrBot):
         :param name: Optional filename for the uploaded file.
         :param size: Optional expected size in bytes (informational).
         :param stream_type: Optional MIME type for the uploaded file.
+        :param in_reply_to: Optional original message to reply to as a Mattermost thread.
         :return: Stream object on which upload status can be monitored.
         """
-        stream = Stream(user, fsource, name, size, stream_type)
+        try:
+            stream = Stream(user, fsource, name, size, stream_type, in_reply_to=in_reply_to)
+        except TypeError:
+            stream = Stream(user, fsource, name, size, stream_type)
+            if in_reply_to is not None:
+                stream._in_reply_to = in_reply_to
         log.debug(
             "Requesting upload of %s to %s (size hint: %s, stream type: %s).",
             name,
